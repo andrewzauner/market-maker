@@ -167,3 +167,30 @@ async def test_server_pairs_quote_files_with_their_trades(tmp_path, config):
     init = next(m for m in sent if m["type"] == "init")
     assert (init["quote_total"], init["trade_total"]) == (4, 1)
     assert "Trades replayed:   1" in sent[-1]["summary"]
+
+
+async def test_server_sends_universe_results_per_symbol(tmp_path, config):
+    from market_maker.universe import write_results
+
+    data_dir = tmp_path / "data"
+    server = DashboardServer(str(data_dir), config.config_file)
+    assert server.universe() is None  # nothing until a universe backtest has run
+
+    write_results([
+        {"day": "2026-12-14", "symbol": "F", "price": 11.8, "spread_bps": 8.5, "pnl": 1.5, "shares": 100, "fills": 10},
+        {"day": "2026-12-15", "symbol": "F", "price": 11.9, "spread_bps": 8.4, "pnl": -0.5, "shares": 100, "fills": 10},
+        {"day": "2026-12-14", "symbol": "BAD", "error": "ValueError: bad row"},
+    ], str(data_dir / "universe" / "results.csv"))
+
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    await server.handle({"type": "universe"}, send)
+    u = sent[-1]
+    assert u["type"] == "universe" and u["days"] == ["2026-12-14", "2026-12-15"]
+    assert u["replays"] == 3 and u["errors"] == 1
+    (f,) = u["symbols"]
+    assert f["symbol"] == "F" and f["pnl"] == 1.0 and f["up_days"] == 1 and f["pnl_per_share_cents"] == 0.5
+    json.dumps(u)  # goes over the websocket as JSON

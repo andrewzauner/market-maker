@@ -216,6 +216,21 @@
     <div class="chart-head"><h2>Run summary</h2></div>
     <pre id="summary"></pre>
   </section>
+
+  <section class="card" id="universe-card" style="margin-top:16px; display:none">
+    <div class="chart-head">
+      <h2>Universe backtest: P&amp;L by symbol against quoted spread</h2>
+      <span class="muted" id="universe-note" style="font-size:12px"></span>
+    </div>
+    <div class="muted" style="font-size:12px; margin-bottom:8px">One dot per symbol, all days combined; dot area is shares traded. Run <code>python -m market_maker.universe backtest</code> to refresh.</div>
+    <div class="chart" id="universe-chart" style="height: 340px"><canvas></canvas><div class="tip"></div></div>
+    <div class="scroll" style="max-height: 420px; margin-top: 12px">
+      <table>
+        <thead id="universe-head"></thead>
+        <tbody id="universe-rows"></tbody>
+      </table>
+    </div>
+  </section>
 </div>
 
 <script>
@@ -233,14 +248,16 @@ const PARAM_LABELS = {
   spread_factor: ["Spread factor", 0.05], order_size: ["Order size (shares)", 1],
   order_refresh_seconds: ["Requote every (s)", 1], min_spread_bps: ["Min half-spread (bps)", 0.5],
   inventory_skew_bps: ["Inventory skew (bps per lot)", 0.5], requote_threshold_bps: ["Requote on move (bps, 0 = off)", 0.5],
-  microprice_weight: ["Microprice weight (0–1)", 0.25],
+  microprice_weight: ["Microprice weight (0–1)", 0.25], order_notional: ["Order size ($, 0 = use shares)", 100],
+  vol_spread_factor: ["Volatility spread (× 10s move, 0 = off)", 0.25],
   max_inventory_skew: ["Max inventory skew", 0.05], max_position_per_symbol: ["Max $ per symbol", 100],
   latency: ["Order latency (s)", 0.01], fee_per_share: ["Fee per share ($)", 0.001],
 };
 const MAX_POINTS = 3000;
 
 // ---- state ---------------------------------------------------------------
-let ws, state = "idle", run = null, selected = null;
+let ws, state = "idle", run = null, selected = null, universe = null;
+let universeSort = { key: "pnl", desc: true };
 
 function newRun(init) {
   return {
@@ -277,6 +294,10 @@ function handle(msg) {
     for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB${d.trades ? ", with trades" : ", quotes only"})`, d.name));
     if (prev && msg.datasets.some((d) => d.name === prev)) sel.value = prev;
     buildParams(msg.params);
+  } else if (msg.type === "universe") {
+    universe = msg.symbols && msg.symbols.length ? msg : null;
+    $("universe-card").style.display = universe ? "" : "none";
+    if (universe) renderUniverse();
   } else if (msg.type === "status") {
     setStatus(msg.message);
   } else if (msg.type === "error") {
@@ -425,7 +446,7 @@ function renderFills(fills) {
 // ---- charts -----------------------------------------------------------------
 let drawPending = false;
 function scheduleDraw() { if (!drawPending) { drawPending = true; requestAnimationFrame(() => { drawPending = false; drawAll(); }); } }
-function drawAll() { if (run) { drawPnl(); drawPrice(); } }
+function drawAll() { if (run) { drawPnl(); drawPrice(); } if (universe) drawUniverse(); }
 window.addEventListener("resize", scheduleDraw);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scheduleDraw);
 
@@ -542,6 +563,107 @@ function drawPrice() {
   ] };
   drawHover(box);
 }
+
+// ---- universe ------------------------------------------------------------------
+const UNIVERSE_COLS = [
+  ["symbol", "Symbol", null], ["price", "Price", (v) => v.toFixed(2)],
+  ["spread_bps", "Spread (bps)", (v) => v.toFixed(1)], ["one_tick_pct", "1-tick %", (v) => v.toFixed(0)],
+  ["turnover_per_min", "Queue turns/min", (v) => v.toFixed(2)], ["vol_bps_1m", "1-min vol (bps)", (v) => v.toFixed(1)],
+  ["days", "Days", String], ["up_days", "Up days", String], ["shares", "Shares", (v) => v.toLocaleString()],
+  ["pnl", "P&L", money], ["pnl_per_share_cents", "¢/share", (v) => v.toFixed(2)],
+  ["markout_fill", "Markout fill ¢", (v) => v.toFixed(2)], ["markout_1s", "1s ¢", (v) => v.toFixed(2)],
+  ["markout_30s", "30s ¢", (v) => v.toFixed(2)],
+];
+const SIGNED = new Set(["pnl", "pnl_per_share_cents", "markout_fill", "markout_1s", "markout_30s"]);
+
+function renderUniverse() {
+  const u = universe, syms = u.symbols;
+  const pnl = syms.reduce((a, s) => a + s.pnl, 0), shares = syms.reduce((a, s) => a + s.shares, 0);
+  const up = syms.filter((s) => s.pnl > 0).length;
+  $("universe-note").textContent = `${syms.length} symbols × ${u.days.length} days (${u.days[0]} to ${u.days[u.days.length - 1]}), ` +
+    `${money(pnl)} total, ${shares ? (pnl / shares * 100).toFixed(2) : "0"}¢/share, ${up} symbols up` +
+    (u.errors ? `, ${u.errors} replays failed` : "");
+  $("universe-head").innerHTML = "<tr>" + UNIVERSE_COLS.map(([k, label]) =>
+    `<th data-key="${k}" style="cursor:pointer" aria-sort="${universeSort.key === k ? (universeSort.desc ? "descending" : "ascending") : "none"}">${label}${universeSort.key === k ? (universeSort.desc ? " ▾" : " ▴") : ""}</th>`).join("") + "</tr>";
+  for (const th of $("universe-head").querySelectorAll("th")) th.onclick = () => {
+    const k = th.dataset.key;
+    universeSort = { key: k, desc: universeSort.key === k ? !universeSort.desc : k !== "symbol" };
+    renderUniverse();
+  };
+  const { key, desc } = universeSort;
+  const sorted = [...syms].sort((a, b) => {
+    const x = a[key], y = b[key];
+    if (x == null) return 1; if (y == null) return -1;
+    const c = typeof x === "string" ? x.localeCompare(y) : x - y;
+    return desc ? -c : c;
+  });
+  $("universe-rows").innerHTML = sorted.map((s) => "<tr>" + UNIVERSE_COLS.map(([k, , fmt]) => {
+    const v = s[k];
+    const text = v == null ? "–" : fmt ? fmt(v) : v;
+    return `<td class="${SIGNED.has(k) && v != null ? signClass(v) : ""}">${text}</td>`;
+  }).join("") + "</tr>").join("");
+  scheduleDraw();
+}
+
+function drawUniverse() {
+  const box = $("universe-chart"), { ctx, w, h } = setupCanvas(box);
+  const pts = universe.symbols.filter((s) => s.spread_bps > 0 && s.pnl_per_share_cents != null);
+  if (!pts.length) { box._points = []; return; }
+  const pad = { l: 64, r: 20, t: 12, b: 34 };
+  const lx = pts.map((s) => Math.log10(s.spread_bps));
+  const x0 = Math.floor(Math.min(...lx) * 4) / 4, x1 = Math.ceil(Math.max(...lx) * 4) / 4 || x0 + 1;
+  let y0 = Math.min(0, ...pts.map((s) => s.pnl)), y1 = Math.max(0, ...pts.map((s) => s.pnl));
+  const padY = Math.max((y1 - y0) * 0.1, 1); y0 -= padY; y1 += padY;
+  const X = (bps) => pad.l + (Math.log10(bps) - x0) / ((x1 - x0) || 1) * (w - pad.l - pad.r);
+  const Y = (v) => pad.t + (1 - (v - y0) / ((y1 - y0) || 1)) * (h - pad.t - pad.b);
+  ctx.font = "11px system-ui, sans-serif"; ctx.lineWidth = 1; ctx.fillStyle = css("--text-secondary");
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const v of niceTicks(y0, y1, 5)) {
+    ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(v)) + .5); ctx.lineTo(w - pad.r, Math.round(Y(v)) + .5); ctx.stroke();
+    ctx.fillText(money(v).replace(".00", ""), pad.l - 8, Y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (const v of [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200]) {
+    if (Math.log10(v) < x0 - 1e-9 || Math.log10(v) > x1 + 1e-9) continue;
+    ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(Math.round(X(v)) + .5, pad.t); ctx.lineTo(Math.round(X(v)) + .5, h - pad.b); ctx.stroke();
+    ctx.fillText(`${v}`, X(v), h - pad.b + 6);
+  }
+  ctx.fillText("Average quoted spread, bps of price (log scale)", pad.l + (w - pad.l - pad.r) / 2, h - 14);
+  ctx.strokeStyle = css("--axis"); ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(0)) + .5); ctx.lineTo(w - pad.r, Math.round(Y(0)) + .5); ctx.stroke(); ctx.setLineDash([]);
+  const maxShares = Math.max(...pts.map((s) => s.shares), 1), surface = css("--surface-1"), color = css("--series-1");
+  box._points = pts.map((s) => ({ s, x: X(s.spread_bps), y: Y(s.pnl), r: 4 + 10 * Math.sqrt(s.shares / maxShares) }));
+  for (const p of [...box._points].sort((a, b) => b.r - a.r)) {
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.globalAlpha = 0.75; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
+  }
+  // Name the biggest winners and losers; the rest are in the tooltip and table.
+  const named = [...box._points].sort((a, b) => Math.abs(b.s.pnl) - Math.abs(a.s.pnl)).slice(0, 6);
+  ctx.fillStyle = css("--text-primary"); ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.font = "11px system-ui, sans-serif";
+  for (const p of named) ctx.fillText(p.s.symbol, p.x + p.r + 3, p.y);
+  const tip = box.querySelector(".tip"), m = box._mouseXY;
+  const hit = m && box._points.reduce((best, p) => {
+    const d = Math.hypot(p.x - m[0], p.y - m[1]);
+    return d <= Math.max(p.r, 8) + 4 && (!best || d < best.d) ? { p, d } : best;
+  }, null);
+  if (!hit) { tip.style.display = "none"; return; }
+  const s = hit.p.s;
+  ctx.beginPath(); ctx.arc(hit.p.x, hit.p.y, hit.p.r + 2, 0, Math.PI * 2); ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 1.5; ctx.stroke();
+  tip.innerHTML = `<b>${s.symbol}</b> <span class="muted">$${s.price.toFixed(2)}</span>` +
+    `<div class="row">P&amp;L<b style="margin-left:auto; padding-left:12px">${money(s.pnl)} (${s.pnl_per_share_cents.toFixed(2)}¢/share)</b></div>` +
+    `<div class="row">Shares<b style="margin-left:auto; padding-left:12px">${s.shares.toLocaleString()}</b></div>` +
+    `<div class="row">Spread<b style="margin-left:auto; padding-left:12px">${s.spread_cents.toFixed(2)}¢ = ${s.spread_bps.toFixed(1)} bps</b></div>` +
+    `<div class="row">Up days<b style="margin-left:auto; padding-left:12px">${s.up_days} of ${s.days}</b></div>`;
+  tip.style.display = "block";
+  const left = hit.p.x + 14 + tip.offsetWidth > box.clientWidth ? hit.p.x - 14 - tip.offsetWidth : hit.p.x + 14;
+  tip.style.left = `${left}px`; tip.style.top = `${Math.max(4, Math.min(hit.p.y - 20, box.clientHeight - tip.offsetHeight - 4))}px`;
+}
+(() => {
+  const box = $("universe-chart");
+  box.addEventListener("mousemove", (e) => { const r = box.getBoundingClientRect(); box._mouseXY = [e.clientX - r.left, e.clientY - r.top]; scheduleDraw(); });
+  box.addEventListener("mouseleave", () => { box._mouseXY = null; scheduleDraw(); });
+})();
 
 // Crosshair + tooltip on both charts.
 for (const id of ["pnl-chart", "price-chart"]) {

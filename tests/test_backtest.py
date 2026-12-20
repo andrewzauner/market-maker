@@ -276,6 +276,8 @@ def test_download_to_csv_writes_chunks_in_order_and_falls_back_to_iex(tmp_path):
 
     assert feed == "iex"
     assert rows == 3  # 0-5, 5-10, 10-12 minutes
+    from market_maker.download_quotes import NO_LIMIT
+    assert all(r.limit == NO_LIMIT for r in client.requests)  # 10,000-row pages, not the 1,000 default
     t = t.replace(tzinfo=None)  # alpaca-py stores request times as naive UTC
     assert [(r.start, r.end) for r in client.requests] == [
         (t, t + timedelta(minutes=5)),

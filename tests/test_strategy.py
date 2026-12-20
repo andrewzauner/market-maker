@@ -223,3 +223,63 @@ async def test_large_mid_move_requotes_before_the_refresh_timer(monkeypatch):
     strategy.market_data_service._data = {"bid": 99.05, "ask": 101.05}  # 5 bps
     await strategy.on_market_data_update("AAPL", {})
     assert len(order_manager.placed) == 4
+
+
+async def test_order_notional_sizes_orders_in_dollars(monkeypatch):
+    monkeypatch.setitem(MM_PARAMS, "order_notional", 1000)
+    strategy, order_manager = make_strategy(bid=24.99, ask=25.01)
+
+    await strategy.refresh_orders("AAPL")
+
+    assert {(side, qty) for _, side, qty, _ in order_manager.placed} == {("buy", 40), ("sell", 40)}
+    assert strategy.order_size("AAPL", 5000.0) == 1  # never below one share
+
+
+async def test_symbol_overrides_apply_only_to_their_symbol():
+    strategy, order_manager = make_strategy(bid=99.0, ask=101.0)
+    strategy.symbol_overrides = {"AAPL": {"order_size": 5, "spread_factor": 0.0}, "MSFT": {"order_size": 9}}
+
+    await strategy.refresh_orders("AAPL")
+
+    # spread_factor 0 -> quote at the touch; order_size 5 from the override.
+    assert sorted(order_manager.placed) == [("AAPL", "buy", 5, 99.0), ("AAPL", "sell", 5, 101.0)]
+    assert strategy.params("TSLA") is MM_PARAMS
+
+
+def test_config_manager_reads_symbol_overrides():
+    from market_maker.config_manager import ConfigManager
+
+    config = ConfigManager.from_dict({"symbol_overrides": {"F": {"order_size": 20}}})
+    assert config.get_symbol_overrides() == {"F": {"order_size": 20}}
+    assert ConfigManager.from_dict({}).get_symbol_overrides() == {}
+
+
+async def test_volatility_estimate_widens_quotes_in_a_fast_market(monkeypatch):
+    clock = {"t": 0.0}
+    strategy, _ = make_strategy(bid=99.99, ask=100.01)
+    strategy._now = lambda: clock["t"]
+    monkeypatch.setitem(MM_PARAMS, "spread_factor", 0.0)
+    monkeypatch.setitem(MM_PARAMS, "min_spread_bps", 0)
+    monkeypatch.setitem(MM_PARAMS, "vol_spread_factor", 1.0)
+    monkeypatch.setitem(MM_PARAMS, "vol_horizon_seconds", 10)
+
+    # No estimate yet: quote at the touch.
+    assert strategy.quote_prices(99.99, 100.01, 0, symbol="AAPL") == (99.99, 100.01)
+
+    # The mid alternates 100.00 / 100.10 each second: ~10 bps a second.
+    for i in range(1, 200):
+        clock["t"] = float(i)
+        mid = 100.10 if i % 2 else 100.00
+        strategy._update_volatility("AAPL", {"bid": mid - 0.01, "ask": mid + 0.01})
+        # Quotes in between samples are ignored.
+        clock["t"] = i + 0.5
+        strategy._update_volatility("AAPL", {"bid": 50.0, "ask": 50.02})
+
+    sigma = strategy.volatility("AAPL", 10)
+    assert sigma == pytest.approx(0.001 * 10 ** 0.5, rel=0.05)  # 10 bps/s over 10 s
+    buy, sell = strategy.quote_prices(99.99, 100.01, 0, symbol="AAPL")
+    half = sigma * 100
+    assert buy == pytest.approx(100 - half, abs=0.011) and sell == pytest.approx(100 + half, abs=0.011)
+
+    monkeypatch.setitem(MM_PARAMS, "vol_spread_factor", 0)
+    assert strategy.quote_prices(99.99, 100.01, 0, symbol="AAPL") == (99.99, 100.01)

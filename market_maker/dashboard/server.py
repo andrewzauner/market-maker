@@ -39,7 +39,8 @@ EASTERN = ZoneInfo("America/New_York")
 # Strategy parameters the page lets you change (all under "market_making"),
 # plus the one risk parameter that most limits how often the bot trades.
 EDITABLE_MM_PARAMS = ["spread_factor", "order_size", "order_refresh_seconds", "min_spread_bps",
-                      "inventory_skew_bps", "requote_threshold_bps", "microprice_weight"]
+                      "inventory_skew_bps", "requote_threshold_bps", "microprice_weight", "order_notional",
+                      "vol_spread_factor"]
 EDITABLE_RISK_PARAMS = ["max_inventory_skew", "max_position_per_symbol"]
 
 EMIT_INTERVAL = 0.1          # seconds of wall time between updates to the page
@@ -217,6 +218,9 @@ class DashboardServer:
                 pass
 
         await send(self.describe())
+        universe = self.universe()
+        if universe:
+            await send(universe)
         try:
             async for raw in ws:
                 try:
@@ -248,6 +252,24 @@ class DashboardServer:
             "params": {**{k: mm.get(k) for k in EDITABLE_MM_PARAMS},
                        **{k: risk.get(k) for k in EDITABLE_RISK_PARAMS}},
             "running": self.runner is not None and not self.runner.stopped,
+        }
+
+    def universe(self) -> Optional[dict]:
+        """Per-symbol totals from the last universe backtest (data/universe/results.csv), if any."""
+        from market_maker.universe import by_symbol, read_results
+
+        path = os.path.join(self.data_dir, "universe", "results.csv")
+        if not os.path.exists(path):
+            return None
+        rows = read_results(path)
+        return {
+            "type": "universe",
+            "file": os.path.relpath(path),
+            "updated": os.path.getmtime(path),
+            "days": sorted({r["day"] for r in rows}),
+            "replays": len(rows),
+            "errors": sum(1 for r in rows if r.get("error")),
+            "symbols": list(by_symbol(rows).values()),
         }
 
     def _load_quotes(self, name: str) -> List[Event]:
@@ -292,6 +314,8 @@ class DashboardServer:
             await self.download(msg, send)
         elif kind == "hello":
             await send(self.describe())
+        elif kind == "universe":
+            await send(self.universe() or {"type": "universe", "symbols": []})
 
     async def _run(self, runner: ReplayRunner, send):
         try:
