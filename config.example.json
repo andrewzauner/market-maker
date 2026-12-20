@@ -8,7 +8,7 @@
     },
     "risk_parameters": {
         "max_position_size": 10000,
-        "max_position_per_symbol": 1000,
+        "max_position_per_symbol": 5000,
         "max_daily_loss": 1000,
         "max_daily_profit": 1000,
         "max_inventory_skew": 1
@@ -17,14 +17,18 @@
         "spread_factor": 0.2,
         "order_size": 2,
         "order_refresh_seconds": 10,
-        "min_spread_bps": 5,
+        "min_spread_bps": 10,
         "market_bias_threshold": 0.005,
         "max_bias_adjustment": 0.2,
         "inventory_skew_bps": 0,
         "requote_threshold_bps": 0,
         "microprice_weight": 0,
+        "order_notional": 1000,
+        "vol_spread_factor": 3,
+        "vol_horizon_seconds": 10,
         "max_quote_age_seconds": 15
     },
+    "symbol_overrides": {},
     "logging": {
         "level": "INFO",
         "file": "logs/market_maker.log",

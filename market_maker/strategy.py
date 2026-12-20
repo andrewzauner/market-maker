@@ -32,10 +32,16 @@ class MarketMakingStrategy:
         
         self.symbols = config_manager.get_symbols()
         self.market_making_params = config_manager.get_market_making_params()
+        # Per-symbol parameter overrides, e.g. {"F": {"order_size": 20}}.
+        get_overrides = getattr(config_manager, "get_symbol_overrides", None)
+        self.symbol_overrides = get_overrides() if get_overrides else {}
         
         self.last_order_refresh = {symbol: 0 for symbol in self.symbols}
         # Mid price each symbol was last quoted around, for requote_threshold_bps.
         self.last_quoted_mid = {}
+        # Per-symbol volatility estimate: [last sample time, last sample mid,
+        # EWMA of squared log return per second].
+        self._vol = {}
     
     async def initialize(self):
         """Initialize the strategy"""
@@ -46,16 +52,50 @@ class MarketMakingStrategy:
         """Handle market data updates"""
         if symbol not in self.symbols:
             return
+        self._update_volatility(symbol, data)
         if not getattr(self.risk_manager, "trading_allowed", True):
             return  # halted by a risk limit; don't requote
         
         current_time = int(self._now() * 1000)  # Milliseconds
-        refresh_seconds = self.market_making_params["order_refresh_seconds"]
+        refresh_seconds = self.params(symbol)["order_refresh_seconds"]
 
         due = current_time - self.last_order_refresh.get(symbol, 0) > refresh_seconds * 1000
         if due or self._market_moved(symbol):
             await self.refresh_orders(symbol)
             self.last_order_refresh[symbol] = current_time
+
+    VOL_SAMPLE_SECONDS = 1.0
+    VOL_HALFLIFE_SECONDS = 60.0
+
+    def _update_volatility(self, symbol: str, data: dict):
+        """Keep a running estimate of how fast `symbol`'s mid moves.
+
+        The mid is sampled at most once a second (sampling every quote would
+        mostly measure bid/ask flicker) and squared log returns per second are
+        averaged with a one-minute half-life.
+        """
+        bid, ask = (data or {}).get("bid"), (data or {}).get("ask")
+        if not bid or not ask or ask < bid:
+            return
+        now, mid = self._now(), (bid + ask) / 2
+        state = self._vol.get(symbol)
+        if state is None:
+            self._vol[symbol] = [now, mid, None]
+            return
+        dt = now - state[0]
+        if dt < self.VOL_SAMPLE_SECONDS:
+            return
+        rate = math.log(mid / state[1]) ** 2 / dt
+        weight = 1 - 0.5 ** (dt / self.VOL_HALFLIFE_SECONDS)
+        state[2] = rate if state[2] is None else state[2] + weight * (rate - state[2])
+        state[0], state[1] = now, mid
+
+    def volatility(self, symbol: str, horizon_seconds: float) -> float:
+        """Expected size of a `horizon_seconds` mid move, as a fraction of price (0 until known)."""
+        state = self._vol.get(symbol)
+        if not state or state[2] is None:
+            return 0.0
+        return math.sqrt(state[2] * horizon_seconds)
 
     def _market_moved(self, symbol: str) -> bool:
         """Whether the mid has moved requote_threshold_bps since we last quoted.
@@ -64,7 +104,7 @@ class MarketMakingStrategy:
         so a big enough move requotes right away instead of waiting out
         order_refresh_seconds.
         """
-        threshold = self.market_making_params.get("requote_threshold_bps")
+        threshold = self.params(symbol).get("requote_threshold_bps")
         last_mid = self.last_quoted_mid.get(symbol)
         if not threshold or not last_mid:
             return False
@@ -74,13 +114,30 @@ class MarketMakingStrategy:
         mid = (data["bid"] + data["ask"]) / 2
         return abs(mid - last_mid) / last_mid * 10000 >= threshold
 
+    def params(self, symbol: str = None) -> dict:
+        """The market making parameters for `symbol`: the defaults plus its overrides."""
+        overrides = self.symbol_overrides.get(symbol) if symbol else None
+        return {**self.market_making_params, **overrides} if overrides else self.market_making_params
+
+    def order_size(self, symbol: str, price: float) -> int:
+        """Shares per order: order_notional dollars' worth if set, else order_size.
+
+        Across a universe a fixed share count means wildly different risk (one
+        share of a $1,000 stock vs a $3 one); a dollar size evens it out.
+        """
+        params = self.params(symbol)
+        notional = params.get("order_notional") or 0
+        if notional and price > 0:
+            return max(1, int(notional / price))
+        return params["order_size"]
+
     async def refresh_orders(self, symbol: str):
         market_data = self.market_data_service.get_market_data(symbol)
         if not market_data:
             logger.warning(f"No market data available for {symbol}")
             return
 
-        max_age = self.market_making_params.get("max_quote_age_seconds")
+        max_age = self.params(symbol).get("max_quote_age_seconds")
         get_age = getattr(self.market_data_service, "get_quote_age", None)
         age = get_age(symbol) if get_age else None
         if max_age is not None and age is not None and age > max_age:
@@ -96,10 +153,11 @@ class MarketMakingStrategy:
         ask_price = market_data["ask"]
         buy_price, sell_price = self.quote_prices(bid_price, ask_price,
                                                   self.position_manager.get_position(symbol),
-                                                  market_data.get("bid_size"), market_data.get("ask_size"))
+                                                  market_data.get("bid_size"), market_data.get("ask_size"),
+                                                  symbol=symbol)
         self.last_quoted_mid[symbol] = (bid_price + ask_price) / 2
 
-        base_order_size = self.market_making_params["order_size"]
+        base_order_size = self.order_size(symbol, (bid_price + ask_price) / 2)
         current_position = self.position_manager.get_position(symbol)
         
         try:
@@ -145,7 +203,7 @@ class MarketMakingStrategy:
                     f"Sell {sell_qty} @ ${sell_price:.2f}")
 
     def quote_prices(self, bid: float, ask: float, position: int,
-                     bid_size: float = None, ask_size: float = None):
+                     bid_size: float = None, ask_size: float = None, symbol: str = None):
         """Our bid and ask for a market of bid/ask while holding `position` shares.
 
         Quotes sit `half_spread` either side of a reservation price: a fair
@@ -162,7 +220,7 @@ class MarketMakingStrategy:
         quoting around it means our order on the side about to be run over
         is less aggressive. 1 uses the full microprice, 0 the plain mid.
         """
-        params = self.market_making_params
+        params = self.params(symbol)
         tick = 0.01
         mid = (bid + ask) / 2
         spread = ask - bid
@@ -174,9 +232,16 @@ class MarketMakingStrategy:
             fair = mid + weight * (microprice - mid)
 
         min_half_spread = max(params["min_spread_bps"] / 10000 * mid, tick)
+        # Wider in a fast market: at least vol_spread_factor times the move
+        # expected over vol_horizon_seconds, the risk a fill carries while we
+        # hold it.
+        vol_factor = params.get("vol_spread_factor") or 0
+        if vol_factor and symbol is not None:
+            horizon = params.get("vol_horizon_seconds") or 10
+            min_half_spread = max(min_half_spread, vol_factor * self.volatility(symbol, horizon) * mid)
         half_spread = max(spread * (1 - params["spread_factor"]) / 2, min_half_spread)
 
-        lots = position / max(params["order_size"], 1)
+        lots = position / max(self.order_size(symbol, mid), 1)
         skew = lots * params.get("inventory_skew_bps", 0) / 10000 * mid
         reservation = fair - skew
 

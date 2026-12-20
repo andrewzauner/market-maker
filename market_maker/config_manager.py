@@ -59,15 +59,38 @@ class ConfigManager:
             # Blend of the size-weighted microprice into the mid used as fair
             # value: 0 = plain mid, 1 = full microprice.
             "microprice_weight": 0,
+            # Size each order as this many dollars of stock instead of
+            # order_size shares (0 = off), so a universe of $3 and $1,000
+            # stocks carries comparable risk per order.
+            "order_notional": 0,
+            # Keep the half-spread at least this many times the mid move
+            # expected over vol_horizon_seconds (a running estimate per
+            # symbol), so quotes widen when the price moves fast (0 = off).
+            "vol_spread_factor": 0,
+            "vol_horizon_seconds": 10,
             # Cancel a symbol's orders when no valid quote has arrived for this long.
             "max_quote_age_seconds": 15
-        }
+        },
+        # Per-symbol market_making overrides, e.g. {"F": {"min_spread_bps": 10}}.
+        "symbol_overrides": {}
     }
     
     def __init__(self, config_file: str = "config.json"):
         self.config_file = config_file
         self.config = self._load_config()
     
+    @classmethod
+    def from_dict(cls, overrides: Dict[str, Any]) -> "ConfigManager":
+        """A config held only in memory: the defaults merged with `overrides`.
+
+        Nothing is read from or written to disk, which is what batch backtests
+        running in many processes at once need.
+        """
+        manager = cls.__new__(cls)
+        manager.config_file = None
+        manager.config = deep_merge(cls.DEFAULT_CONFIG, overrides)
+        return manager
+
     def _load_config(self) -> Dict[str, Any]:
         """Load configuration from JSON file or environment variables"""
         # Deep copy so env-var overrides below never mutate the class-level defaults.
@@ -102,6 +125,8 @@ class ConfigManager:
     
     def _save_config(self, config: Dict[str, Any]) -> None:
         """Save configuration to file"""
+        if self.config_file is None:
+            return  # in-memory config (from_dict)
         try:
             with open(self.config_file, 'w') as f:
                 json.dump(config, f, indent=4)
@@ -121,6 +146,9 @@ class ConfigManager:
     def get_market_making_params(self) -> Dict[str, Any]:
         return self.config["market_making"]
     
+    def get_symbol_overrides(self) -> Dict[str, Dict[str, Any]]:
+        return self.config.get("symbol_overrides") or {}
+
     def get_debug_mode(self) -> bool:
         return self.config["debug"]
     

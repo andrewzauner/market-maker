@@ -30,6 +30,10 @@ from typing import Iterable, List, Tuple
 
 from market_maker.config_manager import ConfigManager
 
+# Without a limit Alpaca pages 1,000 rows at a time; any limit makes alpaca-py
+# ask for 10,000-row pages, a tenth of the requests against the rate limit.
+NO_LIMIT = 1_000_000_000
+
 CSV_FIELDS = ["timestamp", "symbol", "bid", "ask", "bid_size", "ask_size"]
 TRADE_FIELDS = ["timestamp", "symbol", "price", "size", "exchange", "conditions"]
 
@@ -95,7 +99,7 @@ def fetch_quotes(api_config: dict, symbols: List[str], start: datetime, end: dat
     if client is None:
         client = make_client(api_config)
     request = StockQuotesRequest(symbol_or_symbols=symbols, start=start, end=end,
-                                 feed=DataFeed(feed), limit=limit)
+                                 feed=DataFeed(feed), limit=limit or NO_LIMIT)
     quote_set = client.get_stock_quotes(request)
     data = quote_set.data if hasattr(quote_set, "data") else quote_set
     return [q for symbol in symbols for q in data.get(symbol, [])]
@@ -110,7 +114,7 @@ def fetch_trades(api_config: dict, symbols: List[str], start: datetime, end: dat
     if client is None:
         client = make_client(api_config)
     request = StockTradesRequest(symbol_or_symbols=symbols, start=start, end=end,
-                                 feed=DataFeed(feed), limit=limit)
+                                 feed=DataFeed(feed), limit=limit or NO_LIMIT)
     trade_set = client.get_stock_trades(request)
     data = trade_set.data if hasattr(trade_set, "data") else trade_set
     return [t for symbol in symbols for t in data.get(symbol, [])]
