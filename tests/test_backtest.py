@@ -232,4 +232,41 @@ def test_fetch_quotes_builds_request_and_flattens_symbols():
 
     assert [x.symbol for x in quotes] == ["AAPL", "SPY"]
     assert client.request.symbol_or_symbols == ["AAPL", "SPY"]
-    assert client.request.feed == DataFeed.IEX
+    assert client.request.feed == DataFeed.SIP
+
+
+def test_download_to_csv_writes_chunks_in_order_and_falls_back_to_iex(tmp_path):
+    from datetime import timedelta
+
+    from alpaca.data.enums import DataFeed
+    from market_maker.download_quotes import download_to_csv
+
+    t = datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)
+
+    class _FakeClient:
+        def __init__(self):
+            self.requests = []
+
+        def get_stock_quotes(self, request):
+            if request.feed == DataFeed.SIP:
+                raise RuntimeError("subscription does not permit querying recent SIP data")
+            self.requests.append(request)
+            mid = request.start + (request.end - request.start) / 2
+            return SimpleNamespace(data={"AAPL": [_alpaca_quote("AAPL", mid, 1.0, 1.01)]})
+
+    client = _FakeClient()
+    path = tmp_path / "quotes.csv"
+
+    rows, feed = download_to_csv({}, ["AAPL"], t, t + timedelta(minutes=12), str(path),
+                                 chunk=timedelta(minutes=5), client=client)
+
+    assert feed == "iex"
+    assert rows == 3  # 0-5, 5-10, 10-12 minutes
+    t = t.replace(tzinfo=None)  # alpaca-py stores request times as naive UTC
+    assert [(r.start, r.end) for r in client.requests] == [
+        (t, t + timedelta(minutes=5)),
+        (t + timedelta(minutes=5), t + timedelta(minutes=10)),
+        (t + timedelta(minutes=10), t + timedelta(minutes=12)),
+    ]
+    quotes = load_quotes_csv(str(path))
+    assert [q.timestamp for q in quotes] == sorted(q.timestamp for q in quotes)

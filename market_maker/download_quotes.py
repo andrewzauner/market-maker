@@ -4,16 +4,24 @@
         --start 2026-12-01T14:30:00Z --end 2026-12-01T16:00:00Z --out data/quotes.csv
 
 Credentials come from config.json or MARKET_MAKER_API_KEY / MARKET_MAKER_API_SECRET,
-the same as the live bot. The free IEX feed is the default; pass --feed sip if your
-Alpaca plan includes it. Quote data is dense (liquid symbols can produce
-hundreds of thousands of quotes an hour), so start with a short window.
-Include SPY to give the strategy's market-bias signal something to follow.
+the same as the live bot.
+
+The default feed is SIP: the consolidated best bid/offer across all US
+exchanges, which Alpaca's free plan serves for anything older than 15 minutes.
+If SIP is refused the download falls back to IEX, which only shows the IEX
+exchange's own (usually much wider) quotes.
+
+Quote data is dense (SPY alone produces roughly 20,000 quotes a minute), so
+quotes are fetched and written in time chunks rather than held in memory, and a
+30-60 minute window is plenty to start with. Include SPY to give the strategy's
+market-bias signal something to follow.
 """
 
 import argparse
 import csv
-from datetime import datetime
-from typing import Iterable, List
+import os
+from datetime import datetime, timedelta
+from typing import Iterable, List, Tuple
 
 from market_maker.config_manager import ConfigManager
 
@@ -51,18 +59,58 @@ def write_rows(rows: List[dict], path: str) -> None:
 
 
 def fetch_quotes(api_config: dict, symbols: List[str], start: datetime, end: datetime,
-                 feed: str = "iex", limit=None, client=None) -> List:
+                 feed: str = "sip", limit=None, client=None) -> List:
+    """Fetch quotes for one window in a single request (alpaca-py follows pagination)."""
     from alpaca.data.enums import DataFeed
     from alpaca.data.requests import StockQuotesRequest
 
     if client is None:
-        from alpaca.data.historical import StockHistoricalDataClient
-        client = StockHistoricalDataClient(api_key=api_config["key"], secret_key=api_config["secret"])
+        client = make_client(api_config)
     request = StockQuotesRequest(symbol_or_symbols=symbols, start=start, end=end,
                                  feed=DataFeed(feed), limit=limit)
-    quote_set = client.get_stock_quotes(request)  # alpaca-py follows pagination for us
+    quote_set = client.get_stock_quotes(request)
     data = quote_set.data if hasattr(quote_set, "data") else quote_set
     return [q for symbol in symbols for q in data.get(symbol, [])]
+
+
+def make_client(api_config: dict):
+    from alpaca.data.historical import StockHistoricalDataClient
+    return StockHistoricalDataClient(api_key=api_config["key"], secret_key=api_config["secret"])
+
+
+def download_to_csv(api_config: dict, symbols: List[str], start: datetime, end: datetime, path: str,
+                    feed: str = "sip", chunk: timedelta = timedelta(minutes=5), client=None,
+                    progress=None) -> Tuple[int, str]:
+    """Download quotes chunk by chunk, appending each to `path` in time order.
+
+    Returns (rows written, feed used). If `feed` is "sip" and Alpaca refuses it,
+    retries the whole download with "iex".
+    """
+    client = client or make_client(api_config)
+    try:
+        return _download(client, symbols, start, end, path, feed, chunk, progress), feed
+    except Exception as e:
+        if feed != "sip":
+            raise
+        print(f"SIP feed unavailable ({e}); falling back to IEX quotes.")
+        return _download(client, symbols, start, end, path, "iex", chunk, progress), "iex"
+
+
+def _download(client, symbols, start, end, path, feed, chunk, progress) -> int:
+    total = 0
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        window_start = start
+        while window_start < end:
+            window_end = min(window_start + chunk, end)
+            rows = quotes_to_rows(fetch_quotes({}, symbols, window_start, window_end, feed=feed, client=client))
+            writer.writerows(rows)
+            total += len(rows)
+            if progress:
+                progress(window_end, total)
+            window_start = window_end
+    return total
 
 
 def main(argv=None):
@@ -71,17 +119,20 @@ def main(argv=None):
     parser.add_argument("--start", required=True, help="ISO 8601 start, e.g. 2026-12-01T14:30:00Z")
     parser.add_argument("--end", required=True, help="ISO 8601 end")
     parser.add_argument("--out", required=True, help="CSV file to write")
-    parser.add_argument("--feed", default="iex", choices=["iex", "sip"])
-    parser.add_argument("--limit", type=int, help="max quotes to fetch in total")
+    parser.add_argument("--feed", default="sip", choices=["sip", "iex"],
+                        help="sip = consolidated NBBO (default), iex = IEX exchange only")
+    parser.add_argument("--chunk-minutes", type=float, default=5, help="request size, in minutes")
     parser.add_argument("--config", default="config.json")
     args = parser.parse_args(argv)
 
     api_config = ConfigManager(config_file=args.config).get_api_config()
-    quotes = fetch_quotes(api_config, args.symbols, _parse_time(args.start), _parse_time(args.end),
-                          feed=args.feed, limit=args.limit)
-    rows = quotes_to_rows(quotes)
-    write_rows(rows, args.out)
-    print(f"Wrote {len(rows):,} quotes for {', '.join(args.symbols)} to {args.out}")
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    rows, feed = download_to_csv(
+        api_config, args.symbols, _parse_time(args.start), _parse_time(args.end), args.out,
+        feed=args.feed, chunk=timedelta(minutes=args.chunk_minutes),
+        progress=lambda t, n: print(f"  through {t.isoformat()}: {n:,} quotes", flush=True),
+    )
+    print(f"Wrote {rows:,} {feed.upper()} quotes for {', '.join(args.symbols)} to {args.out}")
 
 
 if __name__ == "__main__":

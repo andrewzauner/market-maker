@@ -68,21 +68,38 @@ python examples/simple_run.py
 
 Wires up the real `market_maker` package end-to-end — `ConfigManager`, `PositionManager`, `MarketDataService`, `OrderManager`, `RiskManager`, `MarketMakingStrategy` — against simulated market data for 20 seconds, then prints final positions and P&L.
 
-### Backtest the real strategy on recorded quotes
-
-Download historical quotes from Alpaca (needs API keys, via `config.json` or the env vars; the free IEX feed is the default):
+### Watch it trade real quotes in your browser
 
 ```bash
-python -m market_maker.download_quotes --symbols AAPL MSFT SPY --start 2026-12-01T14:30:00Z --end 2026-12-01T16:00:00Z --out data/quotes.csv
+python -m market_maker.dashboard
 ```
 
-Then replay them:
+This opens a local page at http://localhost:8765. Pick a quote file from `data/`, choose a speed (1× real time up to Max), and press Start. The server replays the quotes through the same `MarketMakingStrategy`, `RiskManager`, `OrderManager` and `PositionManager` that `main.py` runs live, with the simulated broker filling orders against the recorded market. The page updates about ten times a second with:
+
+- total, realized and unrealized P&L, max drawdown, fills and orders placed, and whether a risk limit has halted trading
+- a P&L chart over time
+- a quotes chart per symbol: the market bid–ask, the bot's own resting bid and ask, and a marker for every fill
+- current positions and a running list of fills
+
+You can pause, change speed mid-run, or stop. "Strategy parameters" lets you change spread factor, order size, requote interval, minimum spread, inventory skew, per-symbol limit, order latency and fees for a run without touching `config.json`. "Download more quotes from Alpaca" fetches another day and time window straight into `data/`. The server only listens on this machine (`--host` to change, `--port`, `--data-dir`, `--no-browser`).
+
+### Get real quote data
+
+Historical quotes come from Alpaca, using the API keys in `config.json` (or the env vars). The downloader uses the **SIP feed**: the consolidated best bid and offer across every US exchange, at full tick resolution, which Alpaca's free plan serves for anything older than 15 minutes. If SIP is refused it falls back to IEX, which only shows one exchange's quotes and is much wider.
 
 ```bash
-python -m market_maker.backtest --quotes data/quotes.csv --equity-csv equity.csv --fills-csv fills.csv
+python -m market_maker.download_quotes --symbols AAPL MSFT SPY --start 2026-12-18T15:00:00Z --end 2026-12-18T15:30:00Z --out data/2026-12-18_AAPL_MSFT_SPY.csv
 ```
 
-This drives the same `MarketMakingStrategy`, `RiskManager`, `OrderManager` and `PositionManager` that `main.py` runs live, with the simulated broker filling orders against the recorded quotes. Time is simulated, so the refresh throttle, stale-quote guard, 1-second fill polling and daily P&L reset all happen at replayed times. A full day of quotes replays in seconds. It prints fills, realized/unrealized P&L, max drawdown and peak exposure, and can write the P&L curve and every fill to CSV. Useful options: `--config` (try different parameters), `--latency 0.05` (order-entry delay in seconds), `--fee-per-share 0.003`, `--symbols AAPL`, and `--verbose` (log every order and risk rejection). Every symbol in the file except SPY is traded by default; SPY only feeds the market-bias signal.
+Quote data is dense: SPY alone sends about 20,000 quotes a minute, so 30 minutes of AAPL, MSFT and SPY is about 730,000 quotes (roughly 40 MB). The download is fetched and written in 5-minute chunks, so memory use stays flat. Include SPY, because the strategy uses it as a market-direction signal. `data/` is git-ignored.
+
+### Backtest from the command line
+
+```bash
+python -m market_maker.backtest --quotes data/2026-12-18_AAPL_MSFT_SPY.csv --equity-csv equity.csv --fills-csv fills.csv
+```
+
+The same replay as the dashboard, run as fast as possible, ending with a printed summary: fills, realized and unrealized P&L, max drawdown, peak exposure, and per-symbol activity. It can write the P&L curve and every fill to CSV. Time is simulated, so the refresh throttle, stale-quote guard, 1-second fill polling and daily P&L reset all happen at replayed times. Useful options: `--config` (try different parameters), `--latency 0.05` (order-entry delay in seconds), `--fee-per-share 0.003`, `--symbols AAPL`, and `--verbose` (log every order and risk rejection). Every symbol in the file except SPY is traded by default; SPY only feeds the market-bias signal.
 
 Any CSV with the header `timestamp,symbol,bid,ask,bid_size,ask_size` works. Timestamps can be RFC 3339 or epoch seconds.
 
@@ -108,7 +125,7 @@ Uses `config.json` (or environment variables). With `"debug": false` and real cr
 pytest
 ```
 
-90 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, and the quote-replay backtester and downloader, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
+97 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester and downloader, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
 
 ## Configuration reference
 
