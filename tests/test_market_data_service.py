@@ -4,6 +4,7 @@ import time
 import pytest
 
 from market_maker.market_data_service import (
+    AlpacaAuthError,
     AlpacaMarketDataSource,
     MarketDataService,
     SimulatedMarketDataSource,
@@ -213,3 +214,19 @@ async def test_quote_age_tracks_last_valid_quote(monkeypatch):
     await service._process_message("AAPL", {"bid": 0, "ask": 100.2})  # invalid: doesn't refresh
 
     assert service.get_quote_age("AAPL") == pytest.approx(12.5)
+
+
+async def test_stream_url_follows_the_configured_feed():
+    urls = []
+
+    def connect_fn(url):
+        urls.append(url)
+        raise AlpacaAuthError("stop here")
+
+    for feed, expected in ((None, "wss://stream.data.alpaca.markets/v2/iex"),
+                           ("SIP", "wss://stream.data.alpaca.markets/v2/sip")):
+        source = AlpacaMarketDataSource({"key": "k", "secret": "s", "data_feed": feed}, connect_fn=connect_fn)
+        await source.connect(["AAPL"], None)  # bad credentials end the loop without retrying
+        assert urls[-1] == expected
+    with pytest.raises(ValueError):
+        AlpacaMarketDataSource({"data_feed": "nasdaq"})

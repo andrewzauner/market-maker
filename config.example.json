@@ -4,7 +4,8 @@
         "provider": "alpaca",
         "key": "YOUR_API_KEY",
         "secret": "YOUR_API_SECRET",
-        "paper_trading": true
+        "paper_trading": true,
+        "data_feed": "iex"
     },
     "risk_parameters": {
         "max_position_size": 10000,

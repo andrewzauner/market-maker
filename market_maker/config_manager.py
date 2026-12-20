@@ -32,7 +32,9 @@ class ConfigManager:
             "provider": "alpaca",
             "key": "YOUR_API_KEY",
             "secret": "YOUR_API_SECRET",
-            "paper_trading": True
+            "paper_trading": True,
+            # Live quote feed: "iex" (free plan) or "sip" (paid, consolidated).
+            "data_feed": "iex"
         },
         "risk_parameters": {
             # Dollar limits. Per-symbol must exceed one share's price or every

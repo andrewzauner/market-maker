@@ -94,10 +94,19 @@ def list_days(root: str) -> List[str]:
     return sorted(d for d in os.listdir(root) if _is_day(d) and os.path.isdir(os.path.join(root, d)))
 
 
+VIEW_FEEDS = ("iex",)
+
+
+def view_path(root: str, day: str, symbol: str, feed: str) -> str:
+    """Where a symbol's quotes from another feed (what a live bot on that feed sees) are kept."""
+    return os.path.join(root, day, f"{symbol}.{feed}.csv")
+
+
 def list_symbols(root: str, day: str) -> List[str]:
     folder = day_dir(root, day)
+    side_files = (".trades.csv",) + tuple(f".{feed}.csv" for feed in VIEW_FEEDS)
     return sorted(f[:-4] for f in os.listdir(folder)
-                  if f.endswith(".csv") and not f.endswith(".trades.csv") and not f.startswith("_"))
+                  if f.endswith(".csv") and not f.endswith(side_files) and not f.startswith("_"))
 
 
 def _is_day(text: str) -> bool:
@@ -220,13 +229,27 @@ def _init_download_worker(api_config: dict, per_minute: int):
 
 
 def _download_in_worker(fn_name: str, *args):
-    return {"download_benchmark": download_benchmark, "download_symbol": download_symbol}[fn_name](
-        _worker_client, *args)
+    fns = {"download_benchmark": download_benchmark, "download_symbol": download_symbol,
+           "download_view_symbol": download_view_symbol}
+    return fns[fn_name](_worker_client, *args)
+
+
+def download_view_symbol(client, day: str, symbol: str, start: datetime, end: datetime, path: str,
+                         feed: str = "iex") -> int:
+    """One symbol's quotes from `feed` alone (no trades: fills still come from the SIP prints)."""
+    part = os.path.join(os.path.dirname(path), "_partial", os.path.basename(path))
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    rows = _download(client, [symbol], start, end, part, feed, timedelta(minutes=10), None, trades=False)
+    if rows == 0:
+        os.remove(part)
+        return 0
+    os.replace(part, path)
+    return rows
 
 
 def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[str],
                       start_et: str = "10:00", end_et: str = "10:30", root: str = ROOT,
-                      workers: int = 6, client=None, log=print) -> Dict[str, int]:
+                      workers: int = 6, client=None, log=print, feed: str = "sip") -> Dict[str, int]:
     """Download every (day, symbol) not already on disk. Returns quote counts by "day/symbol".
 
     A symbol or day with no quotes (a holiday, a delisted ticker) is skipped
@@ -243,12 +266,15 @@ def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[s
             continue
         os.makedirs(day_dir(root, day), exist_ok=True)
         bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
-        if not os.path.exists(bench):
+        if feed == "sip" and not os.path.exists(bench):
             jobs.append((download_benchmark, day, BENCHMARK, start, end, bench))
         for symbol in symbols:
-            path = quotes_path(root, day, symbol)
+            if feed == "sip":
+                path, fn = quotes_path(root, day, symbol), download_symbol
+            else:
+                path, fn = view_path(root, day, symbol, feed), download_view_symbol
             if not os.path.exists(path):
-                jobs.append((download_symbol, day, symbol, start, end, path))
+                jobs.append((fn, day, symbol, start, end, path))
 
     counts: Dict[str, int] = {}
     workers = max(1, workers)
@@ -363,11 +389,22 @@ def market_stats(events: Iterable, symbol: str, max_gap: float = 5.0) -> dict:
 
 # --- batch backtest -------------------------------------------------------------
 
-def load_symbol_day(root: str, day: str, symbol: str, use_trades: bool = True) -> list:
-    """The symbol's quotes and trades merged with the day's benchmark, in time order."""
+def load_symbol_day(root: str, day: str, symbol: str, use_trades: bool = True,
+                    view: Optional[str] = None) -> list:
+    """The symbol's quotes and trades merged with the day's benchmark, in time order.
+
+    view: also replay this feed's quotes (e.g. "iex") as what the strategy
+    sees; fills and marks still use the SIP quotes and trades.
+    """
     from market_maker.backtest import load_events, load_quotes_csv
 
-    events = load_events(quotes_path(root, day, symbol), use_trades=use_trades)
+    view_file = None
+    if view:
+        view_file = view_path(root, day, symbol, view)
+        if not os.path.exists(view_file):
+            raise FileNotFoundError(f"no {view.upper()} quotes for {symbol} on {day}; "
+                                    f"run: download --feed {view}")
+    events = load_events(quotes_path(root, day, symbol), use_trades=use_trades, view_path=view_file)
     bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
     if symbol != BENCHMARK and os.path.exists(bench):
         events = list(heapq.merge(events, load_quotes_csv(bench), key=lambda e: e.timestamp))
@@ -387,7 +424,8 @@ def run_one(job: dict) -> List[dict]:
     root, day, symbol = job["root"], job["day"], job["symbol"]
     base = {"day": day, "symbol": symbol}
     try:
-        events = load_symbol_day(root, day, symbol, use_trades=job.get("use_trades", True))
+        events = load_symbol_day(root, day, symbol, use_trades=job.get("use_trades", True),
+                                 view=job.get("view"))
         base.update(market_stats(events, symbol))
     except Exception as e:
         return [{**base, "config_id": i, "error": f"{type(e).__name__}: {e}"}
@@ -433,14 +471,16 @@ RESULT_FIELDS = [
 
 def run_universe(config: dict, root: str = ROOT, days: Optional[Sequence[str]] = None,
                  symbols: Optional[Sequence[str]] = None, latency: float = 0.0, fee_per_share: float = 0.0,
-                 use_trades: bool = True, workers: Optional[int] = None, log=print) -> List[dict]:
+                 use_trades: bool = True, workers: Optional[int] = None, log=print,
+                 view: Optional[str] = None) -> List[dict]:
     """Backtest every (day, symbol) on disk in parallel; one result row each."""
-    return run_configs([config], root, days, symbols, latency, fee_per_share, use_trades, workers, log)
+    return run_configs([config], root, days, symbols, latency, fee_per_share, use_trades, workers, log, view)
 
 
 def run_configs(configs: Sequence[dict], root: str = ROOT, days: Optional[Sequence[str]] = None,
                 symbols: Optional[Sequence[str]] = None, latency: float = 0.0, fee_per_share: float = 0.0,
-                use_trades: bool = True, workers: Optional[int] = None, log=print) -> List[dict]:
+                use_trades: bool = True, workers: Optional[int] = None, log=print,
+                view: Optional[str] = None) -> List[dict]:
     """Backtest every (day, symbol) under every config; rows carry the config's index as config_id."""
     days = list(days or list_days(root))
     jobs = []
@@ -449,7 +489,8 @@ def run_configs(configs: Sequence[dict], root: str = ROOT, days: Optional[Sequen
         for symbol in (symbols or available):
             if symbol in available:
                 jobs.append({"root": root, "day": day, "symbol": symbol, "configs": list(configs),
-                             "latency": latency, "fee_per_share": fee_per_share, "use_trades": use_trades})
+                             "latency": latency, "fee_per_share": fee_per_share, "use_trades": use_trades,
+                             "view": view})
     if not jobs:
         raise ValueError(f"no data under {root} for those days/symbols; run the download first")
     # Big symbols first, so the long replays don't start last and leave cores idle.
@@ -628,13 +669,64 @@ def summarize_sweep(rows: List[dict], combos: List[Dict[str, object]], train_day
             line[f"{label}_cents_per_share"] = round(pnl / shares * 100, 3) if shares else None
             line[f"{label}_symbols_up"] = sum(1 for v in symbols.values() if v["pnl"] > 0)
             line[f"{label}_symbols"] = len(symbols)
+            line[f"{label}_t"] = t_stat([r["pnl"] or 0 for r in picked])
         out.append(line)
     return out
 
 
+def rolling_walk_forward(rows: List[dict], combos: List[Dict[str, object]], lookback: int) -> dict:
+    """Each day, trade the config that made the most over the previous `lookback` days.
+
+    This is how settings would really be chosen: from recent results only,
+    then lived with for a day. Returns the day-by-day choices and the
+    combined P&L of those choices, next to the best single config in
+    hindsight (which no one could have picked in advance).
+    """
+    days = sorted({r["day"] for r in rows})
+    if not 0 < lookback < len(days):
+        raise ValueError(f"lookback must be between 1 and {len(days) - 1} days")
+    daily: Dict[tuple, float] = {}
+    by_cfg_day: Dict[tuple, List[float]] = {}
+    for r in rows:
+        if r.get("error") or r.get("pnl") is None:
+            continue
+        key = (int(r["config_id"]), r["day"])
+        daily[key] = daily.get(key, 0.0) + r["pnl"]
+        by_cfg_day.setdefault(key, []).append(r["pnl"])
+    steps, chosen_values = [], []
+    for i in range(lookback, len(days)):
+        window = days[i - lookback:i]
+        best = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in window))
+        pnl = daily.get((best, days[i]), 0.0)
+        steps.append({"day": days[i], "config_id": best, "params": combos[best], "pnl": round(pnl, 2)})
+        chosen_values.extend(by_cfg_day.get((best, days[i]), []))
+    test_days = days[lookback:]
+    hindsight = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in test_days))
+    return {
+        "steps": steps,
+        "pnl": round(sum(s["pnl"] for s in steps), 2),
+        "t": t_stat(chosen_values),
+        "hindsight": {"config_id": hindsight, "params": combos[hindsight],
+                      "pnl": round(sum(daily.get((hindsight, d), 0.0) for d in test_days), 2)},
+    }
+
+
+def t_stat(values: Sequence[float]) -> Optional[float]:
+    """Mean over its standard error: how many standard errors the total is from zero.
+
+    Each value is one symbol-day. Symbols on the same day share the market's
+    moves, so the true uncertainty is somewhat larger; treat |t| below ~2 as
+    no evidence either way.
+    """
+    if len(values) < 2:
+        return None
+    sd = statistics.stdev(values)
+    return round(statistics.fmean(values) / (sd / math.sqrt(len(values))), 2) if sd else None
+
+
 def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
     lines = ["  ".join(f"{p:>14}" for p in params) +
-             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}"]
+             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}{'Test t':>8}"]
     for line in sorted(summary, key=lambda l: l["train_pnl"], reverse=True):
         def cps(v):
             return f"{v:7.2f}" if v is not None else f"{'-':>7}"
@@ -642,7 +734,8 @@ def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
                      f"{line['train_pnl']:>11.2f}{cps(line['train_cents_per_share'])}"
                      f"{line['train_symbols_up']:>4}/{line['train_symbols']:<2}"
                      f"{line['test_pnl']:>11.2f}{cps(line['test_cents_per_share'])}"
-                     f"{line['test_symbols_up']:>4}/{line['test_symbols']:<2}")
+                     f"{line['test_symbols_up']:>4}/{line['test_symbols']:<2}"
+                     + (f"{line['test_t']:>8.2f}" if line.get("test_t") is not None else f"{'-':>8}"))
     return "\n".join(lines)
 
 
@@ -701,6 +794,9 @@ def main(argv=None):
     d.add_argument("--symbols", nargs="+", default=DEFAULT_UNIVERSE)
     d.add_argument("--root", default=ROOT)
     d.add_argument("--workers", type=int, default=6, help="parallel download processes")
+    d.add_argument("--feed", choices=("sip",) + VIEW_FEEDS, default="sip",
+                   help="sip (default): quotes and trades to trade against; iex: just IEX quotes, "
+                        "what a live bot on Alpaca's free plan sees (for backtest --view iex)")
     d.add_argument("--config", default="config.json", help="for the API keys")
 
     b = sub.add_parser("backtest", help="backtest every downloaded (symbol, day) in parallel")
@@ -713,6 +809,8 @@ def main(argv=None):
     b.add_argument("--latency", type=float, default=0.2, help="order-entry latency, seconds (default 0.2)")
     b.add_argument("--fee-per-share", type=float, default=0.0)
     b.add_argument("--no-trades", action="store_true")
+    b.add_argument("--view", choices=VIEW_FEEDS,
+                   help="the strategy decides from this feed's quotes (as live on the free plan); fills use SIP")
     b.add_argument("--workers", type=int, help="processes (default: cores - 1)")
     b.add_argument("--out", default=os.path.join(ROOT, "results.csv"))
     b.add_argument("--sort", default="pnl", help="column to sort the summary by")
@@ -725,11 +823,15 @@ def main(argv=None):
     w.add_argument("--config", default="config.json", help="base parameters")
     w.add_argument("--set", dest="overrides", type=_parse_override, action="append", default=[],
                    metavar="KEY=VALUE", help="fixed override on top of the base config (repeatable)")
+    w.add_argument("--days", nargs="+", help="only these days (default: all downloaded)")
     w.add_argument("--symbols", nargs="+")
     w.add_argument("--latency", type=float, default=0.2)
     w.add_argument("--fee-per-share", type=float, default=0.0)
     w.add_argument("--workers", type=int)
+    w.add_argument("--view", choices=VIEW_FEEDS, help="as for backtest")
     w.add_argument("--out", default=os.path.join(ROOT, "sweep.csv"), help="every row, with config_id")
+    w.add_argument("--lookback", type=int,
+                   help="also walk forward: each day, use the config that did best over this many prior days")
 
     s = sub.add_parser("select", help="walk-forward symbol selection from a results CSV")
     s.add_argument("--results", default=os.path.join(ROOT, "results.csv"))
@@ -746,7 +848,7 @@ def main(argv=None):
         print(f"Downloading {len(args.symbols)} symbols x {len(days)} days, "
               f"{args.window[0]}-{args.window[1]} New York time, into {args.root}")
         counts = download_universe(api, args.symbols, days, *args.window, root=args.root,
-                                   workers=args.workers)
+                                   workers=args.workers, feed=args.feed)
         got = sum(1 for n in counts.values() if n)
         print(f"Done: {got} new symbol-days, {sum(counts.values()):,} quotes.")
 
@@ -755,7 +857,7 @@ def main(argv=None):
         started = time.perf_counter()
         rows = run_universe(config, root=args.root, days=args.days, symbols=args.symbols,
                             latency=args.latency, fee_per_share=args.fee_per_share,
-                            use_trades=not args.no_trades, workers=args.workers)
+                            use_trades=not args.no_trades, workers=args.workers, view=args.view)
         write_results(rows, args.out)
         errors = [r for r in rows if r.get("error")]
         for r in errors:
@@ -771,15 +873,25 @@ def main(argv=None):
         configs = [apply_params(base, c) for c in combos]
         started = time.perf_counter()
         print(f"{len(combos)} parameter combinations over every downloaded symbol-day...")
-        rows = run_configs(configs, root=args.root, symbols=args.symbols, latency=args.latency,
-                           fee_per_share=args.fee_per_share, workers=args.workers)
+        rows = run_configs(configs, root=args.root, days=args.days, symbols=args.symbols, latency=args.latency,
+                           fee_per_share=args.fee_per_share, workers=args.workers, view=args.view)
         write_results(rows, args.out)
         summary = summarize_sweep(rows, combos, args.train_days)
         days = sorted({r["day"] for r in rows})
         print(f"\nDone in {time.perf_counter() - started:.0f}s; rows in {args.out}")
         print(f"Train: {', '.join(days[:args.train_days])}   Test: {', '.join(days[args.train_days:])}")
-        print("Sorted by training P&L. 'Up' = symbols with positive P&L.\n")
+        print("Sorted by training P&L. 'Up' = symbols with positive P&L. 'Test t' = test P&L in standard\n"
+              "errors of symbol-day P&L from zero; below about 2 is indistinguishable from luck.\n")
         print(format_sweep(summary, list(grid)))
+        if args.lookback:
+            wf = rolling_walk_forward(rows, combos, args.lookback)
+            print(f"\nWalk forward, choosing each day on the previous {args.lookback}:")
+            for step in wf["steps"]:
+                params = ", ".join(f"{k}={v}" for k, v in step["params"].items())
+                print(f"  {step['day']}  {params:<50} {step['pnl']:>9.2f}")
+            t = f"t = {wf['t']:.2f}" if wf["t"] is not None else "t = -"
+            print(f"  Total {wf['pnl']:.2f} ({t}).  Best single config in hindsight: "
+                  f"{wf['hindsight']['params']} {wf['hindsight']['pnl']:.2f}")
 
     elif args.command == "select":
         rows = [r for r in read_results(args.results) if int(r.get("config_id") or 0) == args.config_id]

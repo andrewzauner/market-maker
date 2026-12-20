@@ -128,7 +128,16 @@ python -m market_maker.universe sweep --train-days 3 --grid vol_spread_factor=0,
 
 # Choose symbols on the first days (by P&L, markouts, or spread against volatility) and check them on the rest.
 python -m market_maker.universe select --train-days 3 --rule pnl
+
+# Walk forward day by day: each day, use whichever grid setting made the most over the previous 5 days.
+python -m market_maker.universe sweep --lookback 5 --train-days 3 --grid vol_spread_factor=0,2,3
+
+# What the bot would see live on Alpaca's free plan: IEX quotes only (see "Live data: IEX vs SIP" below).
+python -m market_maker.universe download --feed iex --days 2026-12-14 2026-12-18
+python -m market_maker.universe backtest --view iex --set vol_spread_factor=3 --set min_spread_bps=10
 ```
+
+Sweeps print a **t-statistic** for each setting's test-period P&L: the total in standard errors of symbol-day P&L away from zero. Below about 2, the result can't be told apart from luck. Symbols on the same day share the market's moves, so even that understates the noise a little. `--lookback N` adds a rolling walk-forward. Each day it trades the setting that did best over the previous N days, then reports the total next to the best setting in hindsight, which no one could have chosen in advance.
 
 The download is about 1.6 GB and 19 million quotes for 74 symbols over 5 days, and takes about 30 minutes. It stays under Alpaca's free-plan limit of 200 requests a minute. Each symbol is replayed on its own with SPY (thinned to one quote a second) as the market-bias benchmark. For every symbol-day the results record what the market looked like: price, quoted spread in cents and bps, how often the spread was one cent, size at the best price, how many times a minute lit volume turned that queue over, and one-minute volatility. Next to that they record fills, P&L and markouts. The portfolio limits apply across symbols in live trading but per symbol here, so read the results as what each name contributes.
 
@@ -143,6 +152,17 @@ What 74 symbols over Dec 14-18, 2026 showed (chosen on Dec 14-16, checked on Dec
 Scaling the spread to each symbol's volatility removes most of the loss across every minimum spread tried. The quotes stop sitting where fast moves run them over. It doesn't create a dependable profit: the best settings on the first three days ranged from -$95 to +$52 on the last two. Picking symbols by their earlier P&L didn't help either. Names chosen for +3c/share on Dec 14-16 made +0.1-0.3c/share on Dec 17-18, the same as trading all of them. Per-symbol results over 30-minute windows are mostly noise.
 
 `config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum). `config.json` keeps whatever you have set.
+
+Two other ideas were tested on these 5 days and dropped, because both lost money:
+
+- **Leaning quotes with the last few seconds' move** (momentum). Mild settings were noise. A weight of 2 lost $618 on the test days (t = -5.3), because leaning toward the move puts the aggressive quote where the price is running.
+- **Exiting aged inventory at the best price**: once a position was 10-120 seconds old, the reducing order joined the touch. This lost $175-$509 on the test days (t = -3 to -7). An order at the best price gets the toxic fills, whatever it is for.
+
+### Live data: IEX vs SIP
+
+Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange whose book is often wider than the consolidated (SIP) quote and sometimes stale against it. Every backtest above decides from SIP quotes, which a free-plan bot never sees. The live feed is set by `api.data_feed` (`"iex"` by default, `"sip"` with a paid data plan).
+
+`download --feed iex` saves each symbol's IEX quotes next to its SIP file (`AAPL.iex.csv`). `backtest --view iex` and `sweep --view iex` then replay both. The strategy sees only the IEX quotes, as it would live, while fills, markouts and marks use the SIP quotes and trades. This covers two effects: IEX's book can put the "passive" quote somewhere that is really marketable, and it can be stale, so the bot requotes late.
 
 ### Run a richer standalone backtest
 
@@ -166,7 +186,7 @@ Uses `config.json` (or environment variables). With `"debug": false` and real cr
 pytest
 ```
 
-127 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
+133 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
 
 ## Configuration reference
 
@@ -174,6 +194,7 @@ pytest
 |---|---|---|
 | `symbols` | | List of tickers to make markets in. `SPY` is always added automatically as a market-bias benchmark. |
 | `api` | `key`, `secret`, `paper_trading` | Alpaca credentials and paper vs. live flag. |
+| | `data_feed` | Live quote stream: `"iex"` (default; the only real-time feed on the free plan) or `"sip"` (consolidated, paid plan). |
 | `risk_parameters` | `max_position_size` | Max total absolute position value across all symbols. |
 | | `max_position_per_symbol` | Max absolute position value per symbol. |
 | | `max_daily_loss` / `max_daily_profit` | Trading halts for the rest of the day once that day's P&L (measured from the first check after the daily reset) crosses either bound. |
