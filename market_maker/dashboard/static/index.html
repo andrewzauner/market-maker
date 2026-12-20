@@ -144,7 +144,7 @@
       <div class="controls" id="params"></div>
     </details>
     <details>
-      <summary>Download more quotes from Alpaca</summary>
+      <summary>Download more quotes and trades from Alpaca</summary>
       <div class="controls">
         <label>Symbols <input id="dl-symbols" value="AAPL MSFT SPY" style="width: 180px"></label>
         <label>Date <input id="dl-date" type="date"></label>
@@ -152,7 +152,7 @@
         <label>End (ET) <input id="dl-end" type="time" value="10:30"></label>
         <button id="download">Download</button>
       </div>
-      <div class="muted" style="font-size:12px; margin-top:8px">Consolidated (SIP) quotes, at least 15 minutes old, using the API keys in config.json. Include SPY: the strategy uses it as a market-direction signal. Liquid symbols produce about 20,000 quotes a minute, so start with 30–60 minutes.</div>
+      <div class="muted" style="font-size:12px; margin-top:8px">Consolidated (SIP) quotes and trades, at least 15 minutes old, using the API keys in config.json. Include SPY: the strategy uses it as a market-direction signal. Liquid symbols produce about 20,000 quotes a minute, so start with 30–60 minutes.</div>
     </details>
     <div class="progress"><div id="progress"></div></div>
     <div class="status" id="status" role="status" aria-live="polite">Connecting…</div>
@@ -232,6 +232,8 @@ const signClass = (v) => v > 0.005 ? "pos" : v < -0.005 ? "neg" : "";
 const PARAM_LABELS = {
   spread_factor: ["Spread factor", 0.05], order_size: ["Order size (shares)", 1],
   order_refresh_seconds: ["Requote every (s)", 1], min_spread_bps: ["Min half-spread (bps)", 0.5],
+  inventory_skew_bps: ["Inventory skew (bps per lot)", 0.5], requote_threshold_bps: ["Requote on move (bps, 0 = off)", 0.5],
+  microprice_weight: ["Microprice weight (0–1)", 0.25],
   max_inventory_skew: ["Max inventory skew", 0.05], max_position_per_symbol: ["Max $ per symbol", 100],
   latency: ["Order latency (s)", 0.01], fee_per_share: ["Fee per share ($)", 0.001],
 };
@@ -272,7 +274,7 @@ function handle(msg) {
   if (msg.type === "hello") {
     const sel = $("dataset"), prev = msg.select || sel.value;
     sel.innerHTML = msg.datasets.length ? "" : "<option value=''>No quote files in data/ yet: download some below</option>";
-    for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB)`, d.name));
+    for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB${d.trades ? ", with trades" : ", quotes only"})`, d.name));
     if (prev && msg.datasets.some((d) => d.name === prev)) sel.value = prev;
     buildParams(msg.params);
   } else if (msg.type === "status") {
@@ -287,7 +289,8 @@ function handle(msg) {
     $("fills").innerHTML = "";
     $("summary-card").style.display = "none";
     setState("running");
-    setStatus(`Replaying ${run.total.toLocaleString()} quotes from ${etDate.format(new Date(run.start * 1000))}, ${fmtTime(run.start)}–${fmtTime(run.end)} ET`);
+    const tradeNote = msg.trade_total ? ` and ${msg.trade_total.toLocaleString()} trades` : " (no trades file: fills only when quotes cross our orders)";
+    setStatus(`Replaying ${run.total.toLocaleString()} quotes${tradeNote} from ${etDate.format(new Date(run.start * 1000))}, ${fmtTime(run.start)}–${fmtTime(run.end)} ET`);
   } else if (msg.type === "tick" && run) {
     tick(msg);
   } else if (msg.type === "done") {

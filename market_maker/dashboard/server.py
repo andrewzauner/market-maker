@@ -27,7 +27,8 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from market_maker.backtest import QuoteEvent, ReplaySession, default_symbols, load_quotes_csv
+from market_maker.backtest import Event, QuoteEvent, ReplaySession, TradeEvent, default_symbols, load_events
+from market_maker.download_quotes import trades_path_for
 from market_maker.config_manager import ConfigManager
 
 logger = logging.getLogger("MarketMaker")
@@ -37,7 +38,8 @@ EASTERN = ZoneInfo("America/New_York")
 
 # Strategy parameters the page lets you change (all under "market_making"),
 # plus the one risk parameter that most limits how often the bot trades.
-EDITABLE_MM_PARAMS = ["spread_factor", "order_size", "order_refresh_seconds", "min_spread_bps"]
+EDITABLE_MM_PARAMS = ["spread_factor", "order_size", "order_refresh_seconds", "min_spread_bps",
+                      "inventory_skew_bps", "requote_threshold_bps", "microprice_weight"]
 EDITABLE_RISK_PARAMS = ["max_inventory_skew", "max_position_per_symbol"]
 
 EMIT_INTERVAL = 0.1          # seconds of wall time between updates to the page
@@ -48,7 +50,7 @@ MAX_FILLS_PER_UPDATE = 200
 class ReplayRunner:
     """Runs one ReplaySession at a controllable speed and reports to a callback."""
 
-    def __init__(self, quotes: List[QuoteEvent], config_manager: ConfigManager, send,
+    def __init__(self, quotes: List[Event], config_manager: ConfigManager, send,
                  speed: float = 10.0, latency: float = 0.0, fee_per_share: float = 0.0):
         self.quotes = quotes
         self.symbols = default_symbols(quotes)
@@ -62,6 +64,7 @@ class ReplayRunner:
         self._fills_sent = 0
         self._peak_pnl = 0.0
         self._max_drawdown = 0.0
+        self._equity_seen = 0
         self._anchor()
 
     def _anchor(self, replay_time: Optional[float] = None):
@@ -92,7 +95,8 @@ class ReplayRunner:
             "symbols": self.symbols,
             "start": self.quotes[0].timestamp,
             "end": self.quotes[-1].timestamp,
-            "quote_total": len(self.quotes),
+            "quote_total": sum(isinstance(e, QuoteEvent) for e in self.quotes),
+            "trade_total": sum(isinstance(e, TradeEvent) for e in self.quotes),
         })
         last_emit = 0.0
         i, n = 0, len(self.quotes)
@@ -134,8 +138,12 @@ class ReplayRunner:
         realized = pm.realized_pnl
         unrealized = pm.get_total_unrealized_pnl(md)
         total = realized + unrealized
-        self._peak_pnl = max(self._peak_pnl, total)
-        self._max_drawdown = max(self._max_drawdown, self._peak_pnl - total)
+        # Walk every 1-second equity point since the last update (not just
+        # this sample), so the drawdown matches the end-of-run summary.
+        for point in s.equity[self._equity_seen:]:
+            self._peak_pnl = max(self._peak_pnl, point.total_pnl)
+            self._max_drawdown = max(self._max_drawdown, self._peak_pnl - point.total_pnl)
+        self._equity_seen = len(s.equity)
 
         books = {}
         for symbol in self.symbols:
@@ -226,27 +234,31 @@ class DashboardServer:
     def describe(self) -> dict:
         os.makedirs(self.data_dir, exist_ok=True)
         files = sorted(
-            (f for f in os.listdir(self.data_dir) if f.lower().endswith(".csv")),
+            (f for f in os.listdir(self.data_dir)
+             if f.lower().endswith(".csv") and not f.lower().endswith(".trades.csv")),
             key=lambda f: os.path.getmtime(os.path.join(self.data_dir, f)), reverse=True,
         )
         config = ConfigManager(config_file=self.config_file)
         mm, risk = config.get_market_making_params(), config.get_risk_parameters()
         return {
             "type": "hello",
-            "datasets": [{"name": f, "mb": round(os.path.getsize(os.path.join(self.data_dir, f)) / 1e6, 1)}
+            "datasets": [{"name": f, "mb": round(os.path.getsize(os.path.join(self.data_dir, f)) / 1e6, 1),
+                          "trades": os.path.exists(trades_path_for(os.path.join(self.data_dir, f)))}
                          for f in files],
             "params": {**{k: mm.get(k) for k in EDITABLE_MM_PARAMS},
                        **{k: risk.get(k) for k in EDITABLE_RISK_PARAMS}},
             "running": self.runner is not None and not self.runner.stopped,
         }
 
-    def _load_quotes(self, name: str) -> List[QuoteEvent]:
+    def _load_quotes(self, name: str) -> List[Event]:
+        """Quotes from data/<name>, merged with its trades file when there is one."""
         path = os.path.join(self.data_dir, os.path.basename(name))
-        mtime = os.path.getmtime(path)
+        trades = trades_path_for(path)
+        mtime = (os.path.getmtime(path), os.path.getmtime(trades) if os.path.exists(trades) else None)
         cached = self._quote_cache.get(path)
         if cached and cached[0] == mtime:
             return cached[1]
-        quotes = load_quotes_csv(path)
+        quotes = load_events(path)
         self._quote_cache = {path: (mtime, quotes)}  # keep one file in memory
         return quotes
 
@@ -325,7 +337,7 @@ class DashboardServer:
         rows, feed = await asyncio.to_thread(
             download_to_csv, api_config, symbols, start, end, path,
             chunk=timedelta(minutes=5), progress=progress)
-        await send({"type": "status", "message": f"Saved {rows:,} {feed.upper()} quotes to data/{name}"})
+        await send({"type": "status", "message": f"Saved {rows:,} {feed.upper()} quotes and their trades to data/{name}"})
         await send({**self.describe(), "select": name})
 
 

@@ -50,6 +50,15 @@ class ConfigManager:
             "min_spread_bps": 5,
             "market_bias_threshold": 0.005,
             "max_bias_adjustment": 0.2,
+            # Shift both quotes against inventory by this many bps of price per
+            # order_size shares held (0 = off).
+            "inventory_skew_bps": 0,
+            # Requote immediately when the mid moves this many bps (0 = off:
+            # only every order_refresh_seconds).
+            "requote_threshold_bps": 0,
+            # Blend of the size-weighted microprice into the mid used as fair
+            # value: 0 = plain mid, 1 = full microprice.
+            "microprice_weight": 0,
             # Cancel a symbol's orders when no valid quote has arrived for this long.
             "max_quote_age_seconds": 15
         }

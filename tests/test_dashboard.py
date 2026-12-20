@@ -53,6 +53,8 @@ async def test_runner_streams_init_ticks_fills_and_summary(config):
     fills = [f for t in ticks for f in t["fills"]]
     assert [(f["qty"], f["price"]) for f in fills] == [(-2, pytest.approx(100.05)), (2, pytest.approx(99.95))]
     assert "=== Backtest summary ===" in sent[-1]["summary"]
+    # The drawdown tile uses every 1s equity point, as the summary does.
+    assert last["max_drawdown"] == pytest.approx(runner.session.result().max_drawdown)
 
 
 async def test_runner_paces_replay_time_by_speed(config):
@@ -139,3 +141,29 @@ def test_http_serves_the_page_and_404s_everything_else(tmp_path, config):
     assert b"Market maker replay" in page.body
     assert server.process_request(connection, SimpleNamespace(path="/ws")) is None
     assert server.process_request(connection, SimpleNamespace(path="/config.json")).status_code == 404
+
+
+async def test_server_pairs_quote_files_with_their_trades(tmp_path, config):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _write_quotes(data_dir / "day.csv")
+    (data_dir / "day.trades.csv").write_text(
+        "timestamp,symbol,price,size,exchange,conditions\n"
+        f"{T0 + 0.2},AAPL,100.05,50,V,@\n"
+    )
+    _write_quotes(data_dir / "other.csv")
+    server = DashboardServer(str(data_dir), config.config_file)
+
+    datasets = {d["name"]: d["trades"] for d in server.describe()["datasets"]}
+    assert datasets == {"day.csv": True, "other.csv": False}  # trades files aren't listed on their own
+
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    await server.handle({"type": "start", "dataset": "day.csv", "speed": 0}, send)
+    await asyncio.wait_for(server.runner_task, timeout=5)
+    init = next(m for m in sent if m["type"] == "init")
+    assert (init["quote_total"], init["trade_total"]) == (4, 1)
+    assert "Trades replayed:   1" in sent[-1]["summary"]

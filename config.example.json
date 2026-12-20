@@ -20,6 +20,9 @@
         "min_spread_bps": 5,
         "market_bias_threshold": 0.005,
         "max_bias_adjustment": 0.2,
+        "inventory_skew_bps": 0,
+        "requote_threshold_bps": 0,
+        "microprice_weight": 0,
         "max_quote_age_seconds": 15
     },
     "logging": {
