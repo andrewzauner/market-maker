@@ -262,3 +262,45 @@ def test_iex_view_download_and_backtest(tmp_path):
     rows = {r["symbol"]: r for r in u.run_universe(config, root=root, workers=1, view="iex", log=lambda *_: None)}
     assert "error" not in rows["AAA"] and rows["AAA"]["fills"] > 0
     assert "no IEX quotes" in rows["BBB"]["error"]
+
+
+def test_combine_curves_holds_each_symbols_last_value():
+    a = [[0, 1.0, 100.0], [20, 3.0, 0.0]]
+    b = [[10, -2.0, 50.0]]
+    assert u.combine_curves([a, b]) == [[0, 1.0, 100.0], [10, -1.0, 150.0], [20, 1.0, 50.0]]
+
+
+def test_portfolio_summary_compounds_days_on_the_bankroll():
+    rows = [
+        {"day": "d1", "symbol": "A", "pnl": 30.0, "shares": 100, "fills": 4, "curve": [[0, -20.0, 500.0], [10, 30.0, 0.0]]},
+        {"day": "d1", "symbol": "B", "pnl": -10.0, "shares": 50, "fills": 2, "curve": [[0, 0.0, 400.0], [10, -10.0, 0.0]]},
+        {"day": "d2", "symbol": "A", "pnl": -5.0, "shares": 20, "fills": 1, "curve": [[0, -5.0, 100.0]]},
+        {"day": "d2", "symbol": "B", "error": "boom"},
+    ]
+    s = u.portfolio_summary(rows, bankroll=1000)
+    assert [d["pnl"] for d in s["days"]] == [20.0, -5.0]
+    assert [d["ending_bankroll"] for d in s["days"]] == [1020.0, 1015.0]
+    assert s["total_pnl"] == 15.0 and s["ending_bankroll"] == 1015.0 and s["return_pct"] == 1.5
+    assert s["days"][0]["peak_exposure"] == 900.0  # both symbols held at once
+    assert s["peak_exposure"] == 900.0 and s["peak_exposure_pct"] == 90.0
+    assert s["days"][0]["max_drawdown"] == 20.0 and s["days"][0]["up_symbols"] == 1
+    # The account dipped to 980 at d1's start, then from the 1020 high down to 1015.
+    assert s["max_drawdown"] == 20.0 and s["max_drawdown_pct"] == 2.0
+    assert s["up_days"] == 1 and s["errors"] == 1 and s["replays"] == 4 and s["cents_per_share"] == 8.824
+    assert "Ending bankroll    $1,015.00" in u.format_portfolio(s)
+
+
+def test_store_round_trips_a_run(tmp_path):
+    from market_maker.store import ResultStore
+
+    store = ResultStore(str(tmp_path / "runs.db"))
+    rows = [{"day": "d1", "symbol": "A", "pnl": 3.0, "shares": 10, "fills": 2, "halted": False,
+             "curve": [[0, 3.0, 10.0]]}]
+    run_id = store.create_run(config={"api": {"key": "secret"}, "market_making": {"order_size": 2}},
+                              days=["d1"], symbols=None, bankroll=500, name="x")
+    store.finish_run(run_id, rows, u.portfolio_summary(rows, 500))
+    run = store.get_run(run_id)
+    assert run["status"] == "done" and run["params"]["order_size"] == 2 and "api" not in run["config"]
+    assert run["summary"]["total_pnl"] == 3.0 and run["day_results"][0]["curve"] == [[0, 3.0, 10.0]]
+    assert run["rows"][0]["symbol"] == "A" and run["rows"][0]["halted"] is False
+    assert [r["id"] for r in store.list_runs()] == [run_id]

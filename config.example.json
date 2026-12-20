@@ -7,6 +7,9 @@
         "paper_trading": true,
         "data_feed": "iex"
     },
+    "account": {
+        "starting_bankroll": 25000
+    },
     "risk_parameters": {
         "max_position_size": 10000,
         "max_position_per_symbol": 5000,

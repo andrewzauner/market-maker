@@ -70,21 +70,41 @@ python examples/simple_run.py
 
 Wires up the real `market_maker` package end-to-end — `ConfigManager`, `PositionManager`, `MarketDataService`, `OrderManager`, `RiskManager`, `MarketMakingStrategy` — against simulated market data for 20 seconds, then prints final positions and P&L.
 
-### Watch it trade real quotes in your browser
+### Use the dashboard
 
 ```bash
 python -m market_maker.dashboard
 ```
 
-This opens a local page at http://localhost:8765. Pick a quote file from `data/`, choose a speed (1× real time up to Max), and press Start. The server replays the quotes through the same `MarketMakingStrategy`, `RiskManager`, `OrderManager` and `PositionManager` that `main.py` runs live, with the simulated broker filling orders against the recorded market. The page updates about ten times a second with:
+This opens a local page at http://localhost:8765 (only this machine can reach it; `--host`, `--port`, `--data-dir` and `--no-browser` change that).
 
-- total, realized and unrealized P&L, max drawdown, fills and orders placed, and whether a risk limit has halted trading
-- a P&L chart over time
+**Settings** sit at the top and apply to every tab. They're grouped by what they do: Account (starting bankroll, position limits, daily stop), Orders, Pricing and Simulation. Each one has a unit and a one-line explanation; untick *Explanations* for a compact view. *Start from* loads your `config.json`, the recommended settings from `config.example.json`, or the built-in defaults. A dot marks each setting you've changed from that starting point, and *Reset* puts them back. Nothing you change here is written to `config.json`.
+
+**Backtest many days** runs every chosen day × symbol in parallel (5 days of the 74-symbol universe take about 35 seconds on 16 cores):
+
+- Pick days from the calendar (*All*, *Last 5/10/20* or one by one), every downloaded symbol or a list, and whether the strategy sees SIP or only IEX (the free live feed; see [Live data: IEX vs SIP](#live-data-iex-vs-sip)).
+- Results treat all symbols as one account starting from the bankroll, with days back to back:
+  - total P&L and return on the bankroll, and the ending bankroll
+  - max drawdown, and the peak capital in use at any moment across all symbols, as a share of the bankroll
+  - days up, with a t-statistic
+  - the bankroll's path through every day's trading window, and P&L by day
+  - per-symbol results against quoted spread
+- Every run is saved to a local SQLite database, `data/market_maker.db`, and listed under *Past runs* with its settings. Click a run to open it again, or *Use these settings* to copy its settings back into the form.
+
+**Watch a replay** runs one downloaded day (up to 12 symbols), or a quote file in `data/`, through the same `MarketMakingStrategy`, `RiskManager`, `OrderManager` and `PositionManager` that `main.py` runs live, at 1× to max speed. The simulated broker fills orders against the recorded market. You can pause, change speed or stop. The page updates ten times a second with:
+
+- P&L, the bankroll, drawdown, fills and orders, and whether a risk limit has halted trading
+- a P&L chart
 - a quotes chart per symbol: the market bid–ask, the bot's own resting bid and ask, and a marker for every fill
-- current positions and a running list of fills
-- if you have run a universe backtest (below), a chart and sortable table of P&L by symbol against quoted spread, with each symbol's spread, volatility, queue turnover and markouts
+- positions and recent fills
 
-You can pause, change speed mid-run, or stop. "Strategy parameters" lets you change spread factor, order size, requote interval, minimum spread, inventory price skew, requote-on-move threshold, microprice weight, dollar order size, volatility spread, inventory skew limit, per-symbol limit, order latency and fees for a run without touching `config.json`. "Download more quotes and trades from Alpaca" fetches another day and time window straight into `data/`. The server only listens on this machine (`--host` to change, `--port`, `--data-dir`, `--no-browser`).
+**Data** lists the downloaded days and downloads more: a date range for the default universe or your own symbols (days already on disk are skipped). It can also fetch a single quote file for replay.
+
+The database is plain SQLite. Open it with any SQLite tool, for example `sqlite3 data/market_maker.db "select id, name, json_extract(summary, '$.total_pnl') from runs"`. It has three tables:
+
+- `runs`: settings and totals
+- `run_days`: per-day P&L and a 10-second portfolio curve
+- `run_rows`: per symbol-day results
 
 ### Get real quote data
 
@@ -120,7 +140,8 @@ One symbol on one day says little: a market maker's edge is a fraction of a cent
 python -m market_maker.universe download --days 2026-12-14 2026-12-18
 
 # Backtest every symbol-day in parallel with config.json's parameters (--set to override any of them).
-# Writes data/universe/results.csv, which the dashboard draws, and prints per-symbol totals.
+# Prints per-symbol totals and the whole book day by day against the bankroll (--bankroll to change it),
+# writes data/universe/results.csv, and saves the run to data/market_maker.db for the dashboard.
 python -m market_maker.universe backtest --set order_notional=1000 --set vol_spread_factor=3 --set min_spread_bps=10
 
 # Try a grid of parameters; choose on the first 3 days and report what each did on the days after.
@@ -197,7 +218,7 @@ Uses `config.json` (or environment variables). With `"debug": false` and real cr
 pytest
 ```
 
-133 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
+137 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, portfolio totals and the run database, and the dashboard's replay runner, multi-day backtests and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
 
 ## Configuration reference
 
@@ -206,6 +227,7 @@ pytest
 | `symbols` | | List of tickers to make markets in. `SPY` is always added automatically as a market-bias benchmark. |
 | `api` | `key`, `secret`, `paper_trading` | Alpaca credentials and paper vs. live flag. |
 | | `data_feed` | Live quote stream: `"iex"` (default; the only real-time feed on the free plan) or `"sip"` (consolidated, paid plan). |
+| `account` | `starting_bankroll` | Capital backtests and replays start from; returns and drawdowns are measured against it. Live trading uses your Alpaca account's real equity. |
 | `risk_parameters` | `max_position_size` | Max total absolute position value across all symbols. |
 | | `max_position_per_symbol` | Max absolute position value per symbol. |
 | | `max_daily_loss` / `max_daily_profit` | Trading halts for the rest of the day once that day's P&L (measured from the first check after the daily reset) crosses either bound. |
