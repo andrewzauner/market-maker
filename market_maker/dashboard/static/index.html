@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Market maker replay</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f6f6f6;
+    --surface-1: #ffffff;
+    --border: #e2e2e2;
+    --grid: #ececec;
+    --axis: #9c9c9c;
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --series-1: #257de0;     /* total P&L, our bid, buys */
+    --series-2: #f47230;     /* realized P&L, our ask, sells */
+    --band: #e9e9e9;         /* market bid-ask */
+    --band-edge: #b9b9b9;
+    --good: #0aac23;
+    --good-text: #006c10;
+    --critical: #dc3c3d;
+    --critical-text: #b42324;
+    --focus: #257de0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-0: #111111;
+      --surface-1: #191919;
+      --border: #2e2e2e;
+      --grid: #262626;
+      --axis: #6b6b6b;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --band: #2c2c2c;
+      --band-edge: #555555;
+      --good: #0aac23;
+      --good-text: #3fcf55;
+      --critical: #dc3c3d;
+      --critical-text: #f07c7c;
+      --focus: #338ced;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface-0); color: var(--text-primary);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  .muted { color: var(--text-secondary); }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+  select, input, button {
+    font: inherit; color: var(--text-primary); background: var(--surface-1);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-height: 34px;
+  }
+  input[type=number] { width: 96px; }
+  select:focus-visible, input:focus-visible, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button { cursor: pointer; font-weight: 500; }
+  button.primary { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+  button:disabled { opacity: .45; cursor: default; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
+  details .controls { margin-top: 10px; }
+  .status { margin-top: 12px; font-size: 13px; color: var(--text-secondary); min-height: 18px; }
+  .progress { height: 4px; background: var(--grid); border-radius: 2px; margin-top: 10px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--series-1); }
+
+  .tiles { display: grid; grid-template-columns: 1.4fr repeat(5, 1fr); gap: 12px; margin: 16px 0; }
+  .tile .k { font-size: 12px; color: var(--text-secondary); }
+  .tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .tile.hero .v { font-size: 30px; }
+  .tile .sub { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .pos { color: var(--good-text); } .neg { color: var(--critical-text); }
+  .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .chart-card { margin-bottom: 16px; }
+  .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chart-head h2 { font-size: 14px; font-weight: 600; margin: 0; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw-line { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+  .sw-band { width: 14px; height: 10px; border-radius: 2px; display: inline-block; background: var(--band); border: 1px solid var(--band-edge); }
+  .chart { position: relative; height: 260px; }
+  .chart canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .tip {
+    position: absolute; pointer-events: none; display: none; z-index: 2;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12);
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .tip .row { display: flex; align-items: center; gap: 6px; }
+  .tabs { display: flex; gap: 4px; }
+  .tabs button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
+  .tabs button[aria-selected=true] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1.3fr; gap: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th { text-align: right; font-weight: 500; color: var(--text-secondary); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); }
+  th:first-child, td:first-child { text-align: left; }
+  .scroll { max-height: 260px; overflow: auto; }
+  pre { white-space: pre-wrap; font-size: 12px; margin: 0; }
+  @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr); } .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Market maker replay</h1>
+    <span class="muted">Real recorded quotes through the live strategy, risk checks and simulated broker</span>
+  </header>
+
+  <section class="card">
+    <div class="controls">
+      <label>Quote file
+        <select id="dataset" style="min-width: 320px"></select>
+      </label>
+      <label>Speed
+        <select id="speed">
+          <option value="1">1× (real time)</option>
+          <option value="5">5×</option>
+          <option value="20" selected>20×</option>
+          <option value="60">60×</option>
+          <option value="300">300×</option>
+          <option value="0">Max</option>
+        </select>
+      </label>
+      <button id="start" class="primary">Start</button>
+      <button id="pause" disabled>Pause</button>
+      <button id="stop" disabled>Stop</button>
+      <span id="clock" class="muted" style="margin-left:auto; font-variant-numeric: tabular-nums"></span>
+    </div>
+    <details>
+      <summary>Strategy parameters</summary>
+      <div class="controls" id="params"></div>
+    </details>
+    <details>
+      <summary>Download more quotes from Alpaca</summary>
+      <div class="controls">
+        <label>Symbols <input id="dl-symbols" value="AAPL MSFT SPY" style="width: 180px"></label>
+        <label>Date <input id="dl-date" type="date"></label>
+        <label>Start (ET) <input id="dl-start" type="time" value="10:00"></label>
+        <label>End (ET) <input id="dl-end" type="time" value="10:30"></label>
+        <button id="download">Download</button>
+      </div>
+      <div class="muted" style="font-size:12px; margin-top:8px">Consolidated (SIP) quotes, at least 15 minutes old, using the API keys in config.json. Include SPY: the strategy uses it as a market-direction signal. Liquid symbols produce about 20,000 quotes a minute, so start with 30–60 minutes.</div>
+    </details>
+    <div class="progress"><div id="progress"></div></div>
+    <div class="status" id="status" role="status" aria-live="polite">Connecting…</div>
+  </section>
+
+  <section class="tiles" aria-label="Results">
+    <div class="card tile hero"><div class="k">Total P&amp;L</div><div class="v" id="t-total">$0.00</div><div class="sub" id="t-total-sub">realized + open inventory at mid</div></div>
+    <div class="card tile"><div class="k">Realized</div><div class="v" id="t-realized">$0.00</div><div class="sub" id="t-fees"></div></div>
+    <div class="card tile"><div class="k">Unrealized</div><div class="v" id="t-unrealized">$0.00</div></div>
+    <div class="card tile"><div class="k">Max drawdown</div><div class="v" id="t-dd">$0.00</div></div>
+    <div class="card tile"><div class="k">Fills</div><div class="v" id="t-fills">0</div><div class="sub" id="t-shares"></div></div>
+    <div class="card tile"><div class="k">Status</div><div class="v" style="font-size:16px; margin-top:8px" id="t-status"><span class="badge muted">Idle</span></div><div class="sub" id="t-orders"></div></div>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-head">
+      <h2>Profit and loss</h2>
+      <div class="legend">
+        <span><i class="sw-line" style="background: var(--series-1)"></i>Total</span>
+        <span><i class="sw-line" style="background: var(--series-2)"></i>Realized</span>
+      </div>
+    </div>
+    <div class="chart" id="pnl-chart"><canvas></canvas><div class="tip"></div></div>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-head">
+      <h2 id="price-title">Quotes and fills</h2>
+      <div class="tabs" id="symbol-tabs" role="tablist"></div>
+      <div class="legend">
+        <span><i class="sw-band"></i>Market bid–ask</span>
+        <span><i class="sw-line" style="background: var(--series-1)"></i>Our bid</span>
+        <span><i class="sw-line" style="background: var(--series-2)"></i>Our ask</span>
+        <span>▲ Buy fill</span>
+        <span>▼ Sell fill</span>
+      </div>
+    </div>
+    <div class="chart" id="price-chart" style="height: 300px"><canvas></canvas><div class="tip"></div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <div class="chart-head"><h2>Positions</h2></div>
+      <table>
+        <thead><tr><th>Symbol</th><th>Position</th><th>Bid</th><th>Ask</th><th>Unrealized</th></tr></thead>
+        <tbody id="positions"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="chart-head"><h2>Recent fills</h2><span class="muted" id="fills-note" style="font-size:12px"></span></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead>
+          <tbody id="fills"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="summary-card" style="margin-top:16px; display:none">
+    <div class="chart-head"><h2>Run summary</h2></div>
+    <pre id="summary"></pre>
+  </section>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const etDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "short", day: "numeric" });
+const fmtTime = (t) => etTime.format(new Date(t * 1000));
+const money = (v) => (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const price = (v) => v == null ? "–" : v.toFixed(2);
+const signClass = (v) => v > 0.005 ? "pos" : v < -0.005 ? "neg" : "";
+
+const PARAM_LABELS = {
+  spread_factor: ["Spread factor", 0.05], order_size: ["Order size (shares)", 1],
+  order_refresh_seconds: ["Requote every (s)", 1], min_spread_bps: ["Min half-spread (bps)", 0.5],
+  max_inventory_skew: ["Max inventory skew", 0.05], max_position_per_symbol: ["Max $ per symbol", 100],
+  latency: ["Order latency (s)", 0.01], fee_per_share: ["Fee per share ($)", 0.001],
+};
+const MAX_POINTS = 3000;
+
+// ---- state ---------------------------------------------------------------
+let ws, state = "idle", run = null, selected = null;
+
+function newRun(init) {
+  return {
+    start: init.start, end: init.end, total: init.quote_total, symbols: init.symbols,
+    pnl: [],                       // [t, total, realized]
+    prices: Object.fromEntries(init.symbols.map((s) => [s, []])), // [t, bid, ask, ourBid, ourAsk]
+    fills: [],                     // {t, symbol, qty, price}
+    last: null,
+  };
+}
+
+// Keep arrays bounded: when full, drop every other point (oldest data gets coarser).
+function pushBounded(arr, item) {
+  arr.push(item);
+  if (arr.length > MAX_POINTS) {
+    const kept = arr.filter((_, i) => i % 2 === 0 || i === arr.length - 1);
+    arr.length = 0; arr.push(...kept);
+  }
+}
+
+// ---- websocket -------------------------------------------------------------
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => setStatus("Connected. Pick a quote file and press Start.");
+  ws.onclose = () => { setStatus("Disconnected from the dashboard server. Is it still running?"); setState("idle"); setTimeout(connect, 2000); };
+  ws.onmessage = (e) => handle(JSON.parse(e.data));
+}
+const send = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+
+function handle(msg) {
+  if (msg.type === "hello") {
+    const sel = $("dataset"), prev = msg.select || sel.value;
+    sel.innerHTML = msg.datasets.length ? "" : "<option value=''>No quote files in data/ yet: download some below</option>";
+    for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB)`, d.name));
+    if (prev && msg.datasets.some((d) => d.name === prev)) sel.value = prev;
+    buildParams(msg.params);
+  } else if (msg.type === "status") {
+    setStatus(msg.message);
+  } else if (msg.type === "error") {
+    setStatus("Error: " + msg.message);
+    if (state === "loading") setState("idle");
+  } else if (msg.type === "init") {
+    run = newRun(msg);
+    selected = run.symbols[0];
+    buildTabs();
+    $("fills").innerHTML = "";
+    $("summary-card").style.display = "none";
+    setState("running");
+    setStatus(`Replaying ${run.total.toLocaleString()} quotes from ${etDate.format(new Date(run.start * 1000))}, ${fmtTime(run.start)}–${fmtTime(run.end)} ET`);
+  } else if (msg.type === "tick" && run) {
+    tick(msg);
+  } else if (msg.type === "done") {
+    $("summary").textContent = msg.summary;
+    $("summary-card").style.display = "";
+    setState("done");
+    setStatus(msg.stopped ? "Stopped. Open orders were cancelled; the summary covers the replay up to here." : "Replay finished.");
+  }
+}
+
+function tick(m) {
+  run.last = m;
+  pushBounded(run.pnl, [m.t, m.total, m.realized]);
+  for (const s of run.symbols) {
+    const b = m.books[s];
+    if (b.bid != null) pushBounded(run.prices[s], [m.t, b.bid, b.ask, b.our_bid, b.our_ask]);
+  }
+  for (const f of m.fills) { run.fills.push(f); if (run.fills.length > 5000) run.fills.shift(); }
+  renderStats(m);
+  renderFills(m.fills);
+  scheduleDraw();
+}
+
+// ---- controls --------------------------------------------------------------
+function buildParams(params) {
+  const box = $("params");
+  if (box.dataset.built) return;
+  box.dataset.built = "1";
+  const all = { ...params, latency: 0, fee_per_share: 0 };
+  for (const [key, value] of Object.entries(all)) {
+    const [label, step] = PARAM_LABELS[key] || [key, "any"];
+    const l = document.createElement("label");
+    l.textContent = label;
+    const input = document.createElement("input");
+    input.type = "number"; input.step = step; input.min = 0; input.value = value; input.dataset.key = key;
+    l.appendChild(input); box.appendChild(l);
+  }
+}
+function readParams() {
+  const params = {}; let latency = 0, fee = 0;
+  for (const input of $("params").querySelectorAll("input")) {
+    const v = input.value === "" ? null : Number(input.value);
+    if (input.dataset.key === "latency") latency = v || 0;
+    else if (input.dataset.key === "fee_per_share") fee = v || 0;
+    else params[input.dataset.key] = v;
+  }
+  return { params, latency, fee_per_share: fee };
+}
+
+$("start").onclick = () => {
+  if (!$("dataset").value) { setStatus("Download a quote file first (below)."); return; }
+  setState("loading");
+  send({ type: "start", dataset: $("dataset").value, speed: Number($("speed").value), ...readParams() });
+};
+$("pause").onclick = () => {
+  if (state === "running") { send({ type: "pause" }); setState("paused"); }
+  else if (state === "paused") { send({ type: "resume" }); setState("running"); }
+};
+$("stop").onclick = () => send({ type: "stop" });
+$("speed").onchange = () => send({ type: "speed", speed: Number($("speed").value) });
+$("download").onclick = () => {
+  if (!$("dl-date").value) { setStatus("Pick a trading day to download."); return; }
+  send({ type: "download", symbols: $("dl-symbols").value, date: $("dl-date").value, start: $("dl-start").value, end: $("dl-end").value });
+};
+(() => { // default the download date to the last weekday
+  const d = new Date(); do { d.setDate(d.getDate() - 1); } while (d.getDay() === 0 || d.getDay() === 6);
+  $("dl-date").value = d.toISOString().slice(0, 10);
+})();
+
+function setState(s) {
+  state = s;
+  $("start").disabled = s === "loading";
+  $("pause").disabled = !(s === "running" || s === "paused");
+  $("pause").textContent = s === "paused" ? "Resume" : "Pause";
+  $("stop").disabled = !(s === "running" || s === "paused");
+  if (s === "loading") setStatus("Loading quotes…");
+  renderStatusBadge();
+}
+const setStatus = (text) => { $("status").textContent = text; };
+
+function renderStatusBadge() {
+  const halted = run && run.last && run.last.halted;
+  let html;
+  if (halted) html = `<span class="badge neg"><i class="dot" style="background:var(--critical)"></i>Halted by P&amp;L limit</span>`;
+  else if (state === "running") html = `<span class="badge pos"><i class="dot" style="background:var(--good)"></i>Running</span>`;
+  else if (state === "paused") html = `<span class="badge">❚❚ Paused</span>`;
+  else if (state === "done") html = `<span class="badge">✓ Finished</span>`;
+  else if (state === "loading") html = `<span class="badge muted">Loading…</span>`;
+  else html = `<span class="badge muted">Idle</span>`;
+  $("t-status").innerHTML = html;
+}
+
+function buildTabs() {
+  const tabs = $("symbol-tabs");
+  tabs.innerHTML = "";
+  for (const s of run.symbols) {
+    const b = document.createElement("button");
+    b.textContent = s; b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(s === selected));
+    b.onclick = () => { selected = s; buildTabs(); scheduleDraw(); };
+    tabs.appendChild(b);
+  }
+}
+
+// ---- stats & tables ---------------------------------------------------------
+function setMoney(id, v) { const el = $(id); el.textContent = money(v); el.className = "v " + signClass(v); }
+function renderStats(m) {
+  setMoney("t-total", m.total); setMoney("t-realized", m.realized); setMoney("t-unrealized", m.unrealized);
+  $("t-dd").textContent = money(m.max_drawdown);
+  $("t-fees").textContent = m.fees ? `after ${money(m.fees)} fees` : "";
+  $("t-fills").textContent = m.fill_count.toLocaleString();
+  $("t-shares").textContent = `${m.shares.toLocaleString()} shares traded`;
+  $("t-orders").textContent = `${m.orders_placed.toLocaleString()} orders placed`;
+  $("clock").textContent = `${fmtTime(m.t)} ET`;
+  $("progress").style.width = `${(100 * m.quotes_done / run.total).toFixed(1)}%`;
+  renderStatusBadge();
+  $("positions").innerHTML = run.symbols.map((s) => {
+    const b = m.books[s];
+    return `<tr><td>${s}</td><td>${b.position}</td><td>${price(b.bid)}</td><td>${price(b.ask)}</td><td class="${signClass(b.unrealized)}">${money(b.unrealized)}</td></tr>`;
+  }).join("");
+}
+function renderFills(fills) {
+  if (!fills.length) return;
+  const body = $("fills");
+  const rows = fills.slice(-50).reverse().map((f) =>
+    `<tr><td>${fmtTime(f.t)}</td><td>${f.symbol}</td><td>${f.qty > 0 ? "▲ Buy" : "▼ Sell"}</td><td>${Math.abs(f.qty)}</td><td>${f.price.toFixed(2)}</td></tr>`).join("");
+  body.insertAdjacentHTML("afterbegin", rows);
+  while (body.rows.length > 100) body.deleteRow(-1);
+  $("fills-note").textContent = run.fills.length > 100 ? "latest 100" : "";
+}
+
+// ---- charts -----------------------------------------------------------------
+let drawPending = false;
+function scheduleDraw() { if (!drawPending) { drawPending = true; requestAnimationFrame(() => { drawPending = false; drawAll(); }); } }
+function drawAll() { if (run) { drawPnl(); drawPrice(); } }
+window.addEventListener("resize", scheduleDraw);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scheduleDraw);
+
+function setupCanvas(box) {
+  const canvas = box.querySelector("canvas"), dpr = window.devicePixelRatio || 1;
+  const w = box.clientWidth, h = box.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function niceTicks(lo, hi, count) {
+  const span = hi - lo || 1, raw = span / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
+  const ticks = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) ticks.push(Math.round(v / step) * step);
+  return ticks;
+}
+
+// Shared frame: recessive grid + axes, returns scale functions.
+function frame(ctx, w, h, t0, t1, y0, y1, yFmt) {
+  const pad = { l: 64, r: 16, t: 10, b: 26 };
+  const x = (t) => pad.l + (t - t0) / ((t1 - t0) || 1) * (w - pad.l - pad.r);
+  const y = (v) => pad.t + (1 - (v - y0) / ((y1 - y0) || 1)) * (h - pad.t - pad.b);
+  ctx.font = "11px system-ui, sans-serif"; ctx.lineWidth = 1;
+  ctx.fillStyle = css("--text-secondary"); ctx.textBaseline = "middle"; ctx.textAlign = "right";
+  for (const v of niceTicks(y0, y1, 5)) {
+    ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(pad.l, Math.round(y(v)) + .5); ctx.lineTo(w - pad.r, Math.round(y(v)) + .5); ctx.stroke();
+    ctx.fillText(yFmt(v), pad.l - 8, y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const tickCount = Math.max(2, Math.floor((w - pad.l - pad.r) / 110));
+  for (let i = 0; i <= tickCount; i++) {
+    const t = t0 + (t1 - t0) * i / tickCount;
+    ctx.fillText(fmtTime(t), x(t), h - pad.b + 8);
+  }
+  ctx.strokeStyle = css("--axis"); ctx.beginPath(); ctx.moveTo(pad.l, h - pad.b + .5); ctx.lineTo(w - pad.r, h - pad.b + .5); ctx.stroke();
+  return { x, y, pad };
+}
+
+function line(ctx, pts, x, y, idx, color, step) {
+  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  ctx.beginPath(); let on = false, prevY = null;
+  for (const p of pts) {
+    const v = p[idx];
+    if (v == null) { on = false; continue; }
+    const px = x(p[0]), py = y(v);
+    if (!on) { ctx.moveTo(px, py); on = true; }
+    else { if (step && prevY != null) ctx.lineTo(px, prevY); ctx.lineTo(px, py); }
+    prevY = py;
+  }
+  ctx.stroke();
+}
+
+function timeRange() {
+  const t1 = run.last ? run.last.t : run.start;
+  return [run.start, Math.max(t1, run.start + 1)];
+}
+
+function drawPnl() {
+  const box = $("pnl-chart"), { ctx, w, h } = setupCanvas(box), pts = run.pnl;
+  const [t0, t1] = timeRange();
+  let lo = 0, hi = 0;
+  for (const p of pts) { lo = Math.min(lo, p[1], p[2]); hi = Math.max(hi, p[1], p[2]); }
+  const padV = Math.max((hi - lo) * 0.1, 1); lo -= padV; hi += padV;
+  const f = frame(ctx, w, h, t0, t1, lo, hi, (v) => money(v).replace(".00", ""));
+  ctx.strokeStyle = css("--axis"); ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(f.pad.l, Math.round(f.y(0)) + .5); ctx.lineTo(w - f.pad.r, Math.round(f.y(0)) + .5); ctx.stroke(); ctx.setLineDash([]);
+  line(ctx, pts, f.x, f.y, 2, css("--series-2"));
+  line(ctx, pts, f.x, f.y, 1, css("--series-1"));
+  box._hover = { pts, f, rows: (p) => [["--series-1", "Total", money(p[1])], ["--series-2", "Realized", money(p[2])]] };
+  drawHover(box);
+}
+
+function drawPrice() {
+  const box = $("price-chart"), { ctx, w, h } = setupCanvas(box);
+  const pts = run.prices[selected] || [];
+  $("price-title").textContent = `Quotes and fills: ${selected}`;
+  const [t0, t1] = timeRange();
+  if (!pts.length) { box._hover = null; return; }
+  let lo = Infinity, hi = -Infinity;
+  for (const p of pts) for (let i = 1; i <= 4; i++) if (p[i] != null) { lo = Math.min(lo, p[i]); hi = Math.max(hi, p[i]); }
+  const padV = Math.max((hi - lo) * 0.08, 0.02); lo -= padV; hi += padV;
+  const f = frame(ctx, w, h, t0, t1, lo, hi, (v) => v.toFixed(2));
+  // Market bid-ask band.
+  ctx.fillStyle = css("--band"); ctx.beginPath();
+  pts.forEach((p, i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, f.x(p[0]), f.y(p[2])));
+  for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(f.x(pts[i][0]), f.y(pts[i][1]));
+  ctx.closePath(); ctx.fill();
+  ctx.lineWidth = 1; ctx.strokeStyle = css("--band-edge");
+  for (const idx of [1, 2]) { ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, f.x(p[0]), f.y(p[idx]))); ctx.stroke(); }
+  // Our resting quotes (step lines: they hold until requoted).
+  line(ctx, pts, f.x, f.y, 3, css("--series-1"), true);
+  line(ctx, pts, f.x, f.y, 4, css("--series-2"), true);
+  // Fill markers with a 2px surface ring.
+  const surface = css("--surface-1");
+  for (const fl of run.fills) {
+    if (fl.symbol !== selected || fl.t < t0) continue;
+    const px = f.x(fl.t), py = f.y(fl.price), up = fl.qty > 0, r = 6;
+    ctx.beginPath();
+    if (up) { ctx.moveTo(px, py - r); ctx.lineTo(px + r, py + r * 0.8); ctx.lineTo(px - r, py + r * 0.8); }
+    else { ctx.moveTo(px, py + r); ctx.lineTo(px + r, py - r * 0.8); ctx.lineTo(px - r, py - r * 0.8); }
+    ctx.closePath();
+    ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
+    ctx.fillStyle = css(up ? "--series-1" : "--series-2"); ctx.fill();
+  }
+  box._hover = { pts, f, rows: (p) => [
+    ["--band-edge", "Market", `${price(p[1])} × ${price(p[2])}`],
+    ["--series-1", "Our bid", price(p[3])], ["--series-2", "Our ask", price(p[4])],
+  ] };
+  drawHover(box);
+}
+
+// Crosshair + tooltip on both charts.
+for (const id of ["pnl-chart", "price-chart"]) {
+  const box = $(id);
+  box.addEventListener("mousemove", (e) => { const r = box.getBoundingClientRect(); box._mouse = e.clientX - r.left; drawAll(); });
+  box.addEventListener("mouseleave", () => { box._mouse = null; box.querySelector(".tip").style.display = "none"; drawAll(); });
+}
+function drawHover(box) {
+  const tip = box.querySelector(".tip"), hv = box._hover;
+  if (box._mouse == null || !hv || !hv.pts.length) { tip.style.display = "none"; return; }
+  const { pts, f } = hv;
+  let best = pts[0], bestD = Infinity;
+  for (const p of pts) { const d = Math.abs(f.x(p[0]) - box._mouse); if (d < bestD) { bestD = d; best = p; } }
+  const ctx = box.querySelector("canvas").getContext("2d"), px = Math.round(f.x(best[0])) + .5;
+  ctx.strokeStyle = css("--axis"); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(px, f.pad.t); ctx.lineTo(px, box.clientHeight - f.pad.b); ctx.stroke();
+  tip.innerHTML = `<div class="muted">${fmtTime(best[0])} ET</div>` + hv.rows(best).map(([c, k, v]) =>
+    `<div class="row"><i class="sw-line" style="background:var(${c})"></i>${k}<b style="margin-left:auto; padding-left:12px">${v}</b></div>`).join("");
+  tip.style.display = "block";
+  const left = px + 12 + tip.offsetWidth > box.clientWidth ? px - 12 - tip.offsetWidth : px + 12;
+  tip.style.left = `${left}px`; tip.style.top = "8px";
+}
+
+connect();
+</script>
+</body>
+</html>

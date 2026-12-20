@@ -42,7 +42,7 @@ logger = logging.getLogger("MarketMaker")
 BENCHMARK_SYMBOL = "SPY"  # used for market bias, not traded unless asked
 
 
-@dataclass
+@dataclass(slots=True)
 class QuoteEvent:
     timestamp: float
     symbol: str
@@ -224,6 +224,112 @@ class BacktestResult:
                                  f"{fill.price:.4f}", f"{fill.fee:.4f}"])
 
 
+class ReplaySession:
+    """The live components wired to a replay clock, fed one quote at a time.
+
+    ``run_backtest`` drives this as fast as it can; the dashboard drives it at
+    a chosen speed and draws ``snapshot()`` as it goes.
+    """
+
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        symbols: List[str],
+        start_time: float,
+        fill_delay: float = 0.0,
+        fee_per_share: float = 0.0,
+        housekeeping_interval: float = 1.0,
+    ):
+        if not symbols:
+            raise ValueError("no symbols to trade (data only contains the SPY benchmark?)")
+        self.symbols = list(symbols)
+        # The strategy and data service read their symbols from config.
+        config_manager.config["symbols"] = list(symbols)
+
+        self.clock = ReplayClock(start_time)
+        self.start_time = start_time
+        self.position_manager = RecordingPositionManager(self.clock, fee_per_share)
+        # debug=True only selects the simulated data source, which is never
+        # started: quotes are pushed in by feed() instead.
+        self.market_data = MarketDataService({}, symbols, debug=True, clock=self.clock)
+        self.broker = SimulatedTradingClient(market_data=self.market_data, fill_delay=fill_delay,
+                                             clock=self.clock)
+        self.order_manager = OrderManager({}, self.position_manager, client=self.broker, clock=self.clock)
+        self.risk_manager = RiskManager(config_manager, self.position_manager, clock=self.clock)
+        self.strategy = MarketMakingStrategy(config_manager, self.market_data, self.position_manager,
+                                             self.order_manager, self.risk_manager, clock=self.clock)
+        self.max_quote_age = config_manager.get_market_making_params().get("max_quote_age_seconds")
+        self.housekeeping_interval = housekeeping_interval
+        self.next_housekeeping = start_time + housekeeping_interval
+        self.equity: List[EquityPoint] = []
+        self.quote_count = 0
+        self.last_quote_time = start_time
+
+    async def start(self):
+        await self.strategy.initialize()
+
+    def record(self):
+        self.equity.append(EquityPoint(
+            timestamp=self.clock(),
+            realized_pnl=self.position_manager.realized_pnl,
+            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.market_data),
+            gross_exposure=self.position_manager.get_total_position_value(self.market_data),
+        ))
+
+    async def _housekeeping(self):
+        await run_risk_checks(self.order_manager, self.risk_manager, self.market_data, self.max_quote_age)
+        self.record()
+
+    async def feed(self, quote: QuoteEvent):
+        # Run the periodic checks that fall before this quote. Across a long gap
+        # (e.g. overnight) run one check (enough to trip the stale-quote guard)
+        # and then skip ahead rather than ticking through every second.
+        while self.next_housekeeping <= quote.timestamp:
+            self.clock.advance_to(self.next_housekeeping)
+            await self._housekeeping()
+            self.next_housekeeping += self.housekeeping_interval
+            if quote.timestamp - self.next_housekeeping > 60 * self.housekeeping_interval:
+                self.next_housekeeping = quote.timestamp
+        self.clock.advance_to(quote.timestamp)
+        await self.market_data._process_message(quote.symbol, quote.as_quote())
+        self.quote_count += 1
+        self.last_quote_time = quote.timestamp
+
+    async def finish(self):
+        """Wind down: apply final fills, then pull every resting order."""
+        await self.order_manager.update_order_status()
+        await self.order_manager.cancel_all_orders()
+        self.record()
+
+    def result(self) -> BacktestResult:
+        per_symbol: Dict[str, dict] = {s: {"fills": 0, "bought": 0, "sold": 0} for s in self.symbols}
+        for fill in self.position_manager.fills:
+            stats = per_symbol.setdefault(fill.symbol, {"fills": 0, "bought": 0, "sold": 0})
+            stats["fills"] += 1
+            stats["bought" if fill.quantity > 0 else "sold"] += abs(fill.quantity)
+
+        return BacktestResult(
+            symbols=list(self.symbols),
+            start=self.start_time,
+            end=self.last_quote_time,
+            quote_count=self.quote_count,
+            orders_placed=len(self.broker.orders),
+            fills=self.position_manager.fills,
+            equity=self.equity,
+            final_positions=self.position_manager.get_positions(),
+            realized_pnl=self.position_manager.realized_pnl,
+            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.market_data),
+            total_fees=self.position_manager.total_fees,
+            halted=not self.risk_manager.trading_allowed,
+            per_symbol=per_symbol,
+        )
+
+
+def default_symbols(quotes: Iterable[QuoteEvent]) -> List[str]:
+    """Every symbol in the data except the SPY benchmark."""
+    return sorted({q.symbol for q in quotes} - {BENCHMARK_SYMBOL})
+
+
 async def run_backtest(
     quotes: Iterable[QuoteEvent],
     config_manager: ConfigManager,
@@ -232,7 +338,7 @@ async def run_backtest(
     fee_per_share: float = 0.0,
     housekeeping_interval: float = 1.0,
 ) -> BacktestResult:
-    """Replay `quotes` through the strategy and return the results.
+    """Replay `quotes` through the strategy as fast as possible and return the results.
 
     symbols: which symbols to trade. Defaults to every symbol in the data
         except the SPY benchmark (which still feeds the market-bias signal).
@@ -243,80 +349,14 @@ async def run_backtest(
     quotes = list(quotes)
     if not quotes:
         raise ValueError("no quotes to replay")
-    if symbols is None:
-        symbols = sorted({q.symbol for q in quotes} - {BENCHMARK_SYMBOL})
-    if not symbols:
-        raise ValueError("no symbols to trade (data only contains the SPY benchmark?)")
-    # The strategy and data service read their symbols from config.
-    config_manager.config["symbols"] = list(symbols)
-
-    clock = ReplayClock(quotes[0].timestamp)
-    position_manager = RecordingPositionManager(clock, fee_per_share)
-    # debug=True only selects the simulated data source, which is never started:
-    # quotes are pushed in below instead.
-    market_data = MarketDataService({}, symbols, debug=True, clock=clock)
-    broker = SimulatedTradingClient(market_data=market_data, fill_delay=fill_delay, clock=clock)
-    order_manager = OrderManager({}, position_manager, client=broker, clock=clock)
-    risk_manager = RiskManager(config_manager, position_manager, clock=clock)
-    strategy = MarketMakingStrategy(config_manager, market_data, position_manager, order_manager,
-                                    risk_manager, clock=clock)
-    await strategy.initialize()
-
-    max_quote_age = config_manager.get_market_making_params().get("max_quote_age_seconds")
-    equity: List[EquityPoint] = []
-
-    def record():
-        equity.append(EquityPoint(
-            timestamp=clock(),
-            realized_pnl=position_manager.realized_pnl,
-            unrealized_pnl=position_manager.get_total_unrealized_pnl(market_data),
-            gross_exposure=position_manager.get_total_position_value(market_data),
-        ))
-
-    async def housekeeping():
-        await run_risk_checks(order_manager, risk_manager, market_data, max_quote_age)
-        record()
-
-    next_housekeeping = quotes[0].timestamp + housekeeping_interval
+    session = ReplaySession(config_manager, symbols or default_symbols(quotes), quotes[0].timestamp,
+                            fill_delay=fill_delay, fee_per_share=fee_per_share,
+                            housekeeping_interval=housekeeping_interval)
+    await session.start()
     for quote in quotes:
-        # Run the periodic checks that fall before this quote. Across a long gap
-        # (e.g. overnight) run one check (enough to trip the stale-quote guard)
-        # and then skip ahead rather than ticking through every second.
-        while next_housekeeping <= quote.timestamp:
-            clock.advance_to(next_housekeeping)
-            await housekeeping()
-            next_housekeeping += housekeeping_interval
-            if quote.timestamp - next_housekeeping > 60 * housekeeping_interval:
-                next_housekeeping = quote.timestamp
-        clock.advance_to(quote.timestamp)
-        await market_data._process_message(quote.symbol, quote.as_quote())
-
-    # Wind down: apply final fills, then pull every resting order.
-    await order_manager.update_order_status()
-    await order_manager.cancel_all_orders()
-    record()
-
-    per_symbol: Dict[str, dict] = {s: {"fills": 0, "bought": 0, "sold": 0} for s in symbols}
-    for fill in position_manager.fills:
-        stats = per_symbol.setdefault(fill.symbol, {"fills": 0, "bought": 0, "sold": 0})
-        stats["fills"] += 1
-        stats["bought" if fill.quantity > 0 else "sold"] += abs(fill.quantity)
-
-    return BacktestResult(
-        symbols=list(symbols),
-        start=quotes[0].timestamp,
-        end=quotes[-1].timestamp,
-        quote_count=len(quotes),
-        orders_placed=len(broker.orders),
-        fills=position_manager.fills,
-        equity=equity,
-        final_positions=position_manager.get_positions(),
-        realized_pnl=position_manager.realized_pnl,
-        unrealized_pnl=position_manager.get_total_unrealized_pnl(market_data),
-        total_fees=position_manager.total_fees,
-        halted=not risk_manager.trading_allowed,
-        per_symbol=per_symbol,
-    )
+        await session.feed(quote)
+    await session.finish()
+    return session.result()
 
 
 def main(argv=None):
