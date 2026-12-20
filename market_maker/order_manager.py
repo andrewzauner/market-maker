@@ -94,6 +94,10 @@ class SimulatedOrder:
         # Last quote this order was matched against, so one quote's displayed
         # size is never consumed twice by the same order.
         self.last_quote = None
+        # Shares estimated to be ahead of this order at its price (time
+        # priority), consumed by trade prints there. None = not yet known,
+        # because the order has not been at the best price.
+        self.queue_ahead: Optional[float] = None
 
 
 class SimulatedTradingClient(TradingClientInterface):
@@ -119,6 +123,17 @@ class SimulatedTradingClient(TradingClientInterface):
     subscribes to quote updates so crossings between status polls are not missed.
     Quotes can also be pushed directly with :meth:`on_quote` (handy in tests).
 
+    Trade prints (:meth:`on_trade`, fed by the backtester when a trades file
+    is available) add the fills a passive order gets without the market
+    moving through it: a seller hitting the bid we are quoting. Each order
+    keeps a conservative estimate of the shares ahead of it in the queue at
+    its price. It joins behind the displayed size when it matches the best
+    price (or at the front when it improves on it). The estimate shrinks when
+    the displayed size does (cancels ahead of us) and when trades print at
+    our price. Once the queue ahead is used up, further trades at our price
+    fill the order. A trade at a worse price than our limit (through it)
+    fills it outright. Fills from trades are at the limit price.
+
     ``fill_delay`` simulates order-entry latency: a number of seconds, or a
     ``(min, max)`` range to draw from, before a new order can match. ``None``
     makes orders live immediately, which keeps tests fast and deterministic.
@@ -129,6 +144,12 @@ class SimulatedTradingClient(TradingClientInterface):
 
     def __init__(self, market_data=None, fill_delay=(0.1, 1.0), clock=None):
         self.orders: Dict[str, SimulatedOrder] = {}
+        # Orders that can still fill, by symbol; finished ones stay in
+        # self.orders for lookups but are no longer matched.
+        self._live: Dict[str, Dict[str, SimulatedOrder]] = {}
+        # Every fill as it happens: (time, symbol, side, qty, price). The
+        # backtester reads it to measure markouts.
+        self.fill_log: List[tuple] = []
         # Zero-arg callable returning seconds; backtests pass a replay clock so
         # fill_delay is measured in replayed time.
         self._now = clock or (lambda: time.monotonic())
@@ -160,15 +181,71 @@ class SimulatedTradingClient(TradingClientInterface):
         )
         order.active_at = self._now() + self._delay()
         self.orders[order.id] = order
+        self._live.setdefault(order.symbol, {})[order.id] = order
         # A marketable order fills right away against the current quote.
         self._match(order, self._latest_quote(order.symbol), aggressive=True)
         return order
 
     async def on_quote(self, symbol: str, quote: dict):
         """Match every resting order for `symbol` against a new quote."""
-        for order in list(self.orders.values()):
-            if order.symbol == symbol:
-                self._match(order, quote)
+        for order in list(self._live.get(symbol, {}).values()):
+            self._match(order, quote)
+
+    async def on_trade(self, symbol: str, price: float, size: float):
+        """Fill resting orders that a trade print at `price` would have reached."""
+        if price is None or price <= 0 or not size:
+            return
+        now = self._now()
+        for order in list(self._live.get(symbol, {}).values()):
+            if now < order.active_at or order.last_quote is None:
+                continue  # not on the book yet
+            limit = order.limit_price
+            if order.side == "buy":
+                through, at_limit = price < limit, price == limit
+            else:
+                through, at_limit = price > limit, price == limit
+            if through:
+                available = size
+            elif at_limit:
+                ahead = order.queue_ahead if order.queue_ahead is not None else self._touch_size(order)
+                used = min(ahead, size)
+                order.queue_ahead = ahead - used
+                available = size - used
+            else:
+                continue
+            fill_qty = min(order.qty - order.filled_qty, int(available))
+            if fill_qty > 0:
+                self._fill(order, fill_qty, limit, f"trade {size:g} @ ${price:.2f}")
+
+    def _touch_size(self, order: SimulatedOrder) -> float:
+        """Displayed size at the order's price in the last quote it saw (0 if it improves on it)."""
+        quote = order.last_quote or {}
+        if order.side == "buy":
+            best, size = quote.get("bid"), quote.get("bid_size")
+            if best is None or order.limit_price > best:
+                return 0
+        else:
+            best, size = quote.get("ask"), quote.get("ask_size")
+            if best is None or order.limit_price < best:
+                return 0
+        return float(size or 0) if order.limit_price == best else float("inf")
+
+    def _update_queue(self, order: SimulatedOrder, quote: dict) -> None:
+        """Track the queue ahead of a resting order as the displayed size changes."""
+        if order.side == "buy":
+            best, size = quote.get("bid"), quote.get("bid_size")
+        else:
+            best, size = quote.get("ask"), quote.get("ask_size")
+        if best is None:
+            return
+        if best == order.limit_price:
+            size = float(size or 0)
+            # Joining a level puts us behind what is there; cancels ahead of
+            # us can only shrink that.
+            order.queue_ahead = size if order.queue_ahead is None else min(order.queue_ahead, size)
+        elif (order.side == "buy" and order.limit_price > best) or (
+                order.side == "sell" and order.limit_price < best):
+            order.queue_ahead = 0  # we would be the best price on our own
 
     def _match(self, order: SimulatedOrder, quote: Optional[dict], aggressive: bool = False) -> None:
         if not quote or _status_str(order.status) in TERMINAL_STATUSES:
@@ -188,6 +265,7 @@ class SimulatedTradingClient(TradingClientInterface):
             side_name, market_price, size = "bid", quote.get("bid"), quote.get("bid_size")
             crossed = market_price is not None and market_price >= order.limit_price > 0
         if not crossed:
+            self._update_queue(order, quote)
             return
 
         remaining = order.qty - order.filled_qty
@@ -195,21 +273,30 @@ class SimulatedTradingClient(TradingClientInterface):
         if fill_qty <= 0:
             return
         fill_price = market_price if aggressive else order.limit_price
+        self._fill(order, fill_qty, fill_price,
+                   f"{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}")
 
+    def _fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float, reason: str) -> None:
         prior_notional = order.filled_qty * (order.filled_avg_price or 0.0)
         order.filled_qty += fill_qty
         order.filled_avg_price = (prior_notional + fill_qty * fill_price) / order.filled_qty
         order.status = "filled" if order.filled_qty >= order.qty else "partially_filled"
+        self.fill_log.append((self._now(), order.symbol, order.side, fill_qty, fill_price))
+        if order.status == "filled":
+            self._retire(order)
         logger.info(
             f"Simulated fill: {order.side} {fill_qty} {order.symbol} @ ${fill_price:.2f} "
-            f"[{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}] "
-            f"({order.filled_qty}/{order.qty}, {order.status})"
+            f"[{reason}] ({order.filled_qty}/{order.qty}, {order.status})"
         )
+
+    def _retire(self, order: SimulatedOrder) -> None:
+        self._live.get(order.symbol, {}).pop(order.id, None)
 
     async def cancel_order(self, order_id):
         order = self.orders.get(order_id)
         if order and _status_str(order.status) not in TERMINAL_STATUSES:
             order.status = "canceled"
+            self._retire(order)
 
     async def get_order(self, order_id):
         order = self.orders.get(order_id)
@@ -290,9 +377,11 @@ class OrderManager:
         order_details["filled_quantity"] = filled_qty
         order_details["filled_avg_price"] = avg_price
 
-    async def update_order_status(self):
+    async def update_order_status(self, symbol: Optional[str] = None):
         """Apply new (including partial) fills and drop orders that are finished"""
-        for order_id in list(self.active_orders.keys()):
+        for order_id, details in list(self.active_orders.items()):
+            if symbol is not None and details["symbol"] != symbol:
+                continue
             try:
                 order = await self.client.get_order(order_id)
                 if order is None:
@@ -306,27 +395,30 @@ class OrderManager:
             except Exception as e:
                 logger.error(f"Error updating order {order_id}: {e}")
 
-    async def cancel_all_orders(self, symbol: Optional[str] = None):
-        """Cancel all active orders, optionally for a specific symbol.
+    async def cancel_order(self, order_id: str):
+        """Cancel one order, then look it up once more so shares that filled
+        before the cancel took effect still reach PositionManager."""
+        order_details = self.active_orders.get(order_id)
+        if order_details is None:
+            return
+        try:
+            await self.client.cancel_order(order_id)
+        except Exception as e:
+            # Usually means the order already finished; reconcile below either way.
+            logger.warning(f"Error cancelling order {order_id}: {e}")
+        try:
+            order = await self.client.get_order(order_id)
+            if order is not None:
+                self._apply_fills(order_details, order)
+        except Exception as e:
+            logger.error(f"Error reconciling fills for cancelled order {order_id}: {e}")
+        self.active_orders.pop(order_id, None)
 
-        After cancelling, each order is looked up once more so any shares that
-        filled before the cancel took effect still reach PositionManager.
-        """
+    async def cancel_all_orders(self, symbol: Optional[str] = None):
+        """Cancel all active orders, optionally for a specific symbol."""
         for order_id, order_details in list(self.active_orders.items()):
-            if symbol is not None and order_details["symbol"] != symbol:
-                continue
-            try:
-                await self.client.cancel_order(order_id)
-            except Exception as e:
-                # Usually means the order already finished; reconcile below either way.
-                logger.warning(f"Error cancelling order {order_id}: {e}")
-            try:
-                order = await self.client.get_order(order_id)
-                if order is not None:
-                    self._apply_fills(order_details, order)
-            except Exception as e:
-                logger.error(f"Error reconciling fills for cancelled order {order_id}: {e}")
-            self.active_orders.pop(order_id, None)
+            if symbol is None or order_details["symbol"] == symbol:
+                await self.cancel_order(order_id)
         logger.info(f"Cancelled all orders{' for ' + symbol if symbol else ''}")
 
     def get_active_orders(self, symbol: Optional[str] = None) -> List[dict]:

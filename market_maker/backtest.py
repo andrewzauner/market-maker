@@ -16,6 +16,17 @@ CSV format (header required; extra columns are ignored)::
 
 ``timestamp`` may be RFC 3339 (as Alpaca returns it) or epoch seconds.
 
+If a trades file sits next to the quotes (``quotes.trades.csv``, written by
+the downloader), its prints are replayed too, so orders resting at the best
+price fill when someone trades against it (see ``SimulatedTradingClient``).
+Without it, orders fill only when the quotes cross them, which misses most of
+a market maker's passive fills and over-weights the adverse ones.
+
+Trades format::
+
+    timestamp,symbol,price,size,exchange,conditions
+    2026-12-01T14:30:00.123456Z,AAPL,189.11,100,V,@ F
+
 Usage::
 
     python -m market_maker.backtest --quotes data/quotes.csv [--config config.json]
@@ -24,12 +35,16 @@ Usage::
 import argparse
 import asyncio
 import csv
+from collections import deque
+import heapq
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Union
 
 from market_maker.config_manager import ConfigManager
+from market_maker.download_quotes import trades_path_for
 from market_maker.market_data_service import MarketDataService, parse_alpaca_timestamp
 from market_maker.order_manager import OrderManager, SimulatedTradingClient
 from market_maker.position_manager import PositionManager
@@ -40,6 +55,7 @@ from market_maker.strategy import MarketMakingStrategy
 logger = logging.getLogger("MarketMaker")
 
 BENCHMARK_SYMBOL = "SPY"  # used for market bias, not traded unless asked
+MARKOUT_HORIZONS = (1.0, 5.0, 30.0)  # seconds after each fill
 
 
 @dataclass(slots=True)
@@ -59,6 +75,22 @@ class QuoteEvent:
             "ask_size": self.ask_size,
             "timestamp": self.timestamp,
         }
+
+
+@dataclass(slots=True)
+class TradeEvent:
+    timestamp: float
+    symbol: str
+    price: float
+    size: float
+
+
+# Trades that do not show what the lit book would have filled: prints off an
+# exchange (FINRA TRF, i.e. wholesalers and dark pools) and sale conditions
+# for prices set away from the book (average price, derivatively priced,
+# contingent, prior reference, extended hours, out of sequence, cash/next day...).
+OFF_EXCHANGE = {"D"}
+EXCLUDED_CONDITIONS = {"4", "7", "B", "C", "G", "H", "M", "N", "P", "Q", "R", "T", "U", "V", "W", "Z", "9"}
 
 
 def _parse_timestamp(value: str) -> float:
@@ -86,6 +118,42 @@ def load_quotes_csv(path: str) -> List[QuoteEvent]:
                 raise ValueError(f"{path}:{line_no}: bad quote row {row}: {e}") from e
     quotes.sort(key=lambda q: q.timestamp)
     return quotes
+
+
+def load_trades_csv(path: str) -> List[TradeEvent]:
+    """Read trade prints, keeping only lit-exchange trades at book prices, sorted by time."""
+    trades = []
+    with open(path, newline="") as f:
+        for line_no, row in enumerate(csv.DictReader(f), start=2):
+            if (row.get("exchange") or "").strip() in OFF_EXCHANGE:
+                continue
+            if EXCLUDED_CONDITIONS & set((row.get("conditions") or "").split()):
+                continue
+            try:
+                trades.append(TradeEvent(
+                    timestamp=_parse_timestamp(row["timestamp"]),
+                    symbol=row["symbol"].strip(),
+                    price=float(row["price"]),
+                    size=float(row["size"]),
+                ))
+            except (KeyError, ValueError) as e:
+                raise ValueError(f"{path}:{line_no}: bad trade row {row}: {e}") from e
+    trades.sort(key=lambda t: t.timestamp)
+    return trades
+
+
+Event = Union[QuoteEvent, TradeEvent]
+
+
+def load_events(quotes_path: str, use_trades: bool = True) -> List[Event]:
+    """Quotes, merged in time order with the trades file next to them if there is one."""
+    quotes = load_quotes_csv(quotes_path)
+    trades_path = trades_path_for(quotes_path)
+    if not use_trades or not os.path.exists(trades_path):
+        return quotes
+    trades = load_trades_csv(trades_path)
+    # A quote and a trade with the same timestamp: the quote goes first.
+    return list(heapq.merge(quotes, trades, key=lambda e: e.timestamp))
 
 
 class ReplayClock:
@@ -157,6 +225,10 @@ class BacktestResult:
     total_fees: float
     halted: bool = False
     per_symbol: Dict[str, dict] = field(default_factory=dict)
+    trade_count: int = 0
+    # Average P&L per share of our fills marked to the mid at the fill
+    # ("fill") and N seconds later ("1s", ...), in dollars; see ReplaySession.
+    markouts: Dict[str, float] = field(default_factory=dict)
 
     @property
     def total_pnl(self) -> float:
@@ -189,12 +261,16 @@ class BacktestResult:
             f"Period:            {ts(self.start)} -> {ts(self.end)}",
             f"Symbols:           {', '.join(self.symbols)}",
             f"Quotes replayed:   {self.quote_count:,}",
+            (f"Trades replayed:   {self.trade_count:,} (passive orders fill against trade prints)"
+             if self.trade_count else
+             "Trades replayed:   none (orders fill only when quotes cross them; pessimistic)"),
             f"Orders placed:     {self.orders_placed:,}",
             f"Fills:             {len(self.fills):,} ({self.shares_traded:,} shares)",
             f"Realized P&L:      ${self.realized_pnl:,.2f}" + (f" (after ${self.total_fees:,.2f} fees)" if self.total_fees else ""),
             f"Unrealized P&L:    ${self.unrealized_pnl:,.2f} (open inventory marked at last mid)",
             f"Total P&L:         ${self.total_pnl:,.2f} (${per_share:.4f}/share traded)",
             f"Max drawdown:      ${self.max_drawdown:,.2f}",
+            *self._markout_lines(),
             f"Peak gross exposure: ${self.peak_gross_exposure:,.2f}",
         ]
         if self.halted:
@@ -206,6 +282,13 @@ class BacktestResult:
             lines.append(f"{symbol:<8}{s.get('fills', 0):>8}{s.get('bought', 0):>10}"
                          f"{s.get('sold', 0):>10}{self.final_positions.get(symbol, 0):>10}")
         return "\n".join(lines)
+
+    def _markout_lines(self) -> List[str]:
+        if not self.markouts:
+            return []
+        cents = "  ".join(f"{k}: {v * 100:+.2f}c" for k, v in self.markouts.items())
+        return [f"Markout/share:     {cents}",
+                "                   (vs mid at the fill = spread captured; later = after the market moved)"]
 
     def write_equity_csv(self, path: str) -> None:
         with open(path, "w", newline="") as f:
@@ -263,7 +346,15 @@ class ReplaySession:
         self.next_housekeeping = start_time + housekeeping_interval
         self.equity: List[EquityPoint] = []
         self.quote_count = 0
+        self.trade_count = 0
         self.last_quote_time = start_time
+        # Markouts: each fill waits in a per (symbol, horizon) queue until the
+        # first quote after fill time + horizon; the mid before that quote is
+        # the one prevailing at the horizon.
+        self._fills_seen = 0
+        self._markout_wait: Dict[tuple, deque] = {}
+        self._markout_sum = {"fill": 0.0, **{f"{h:g}s": 0.0 for h in MARKOUT_HORIZONS}}
+        self._markout_shares = dict.fromkeys(self._markout_sum, 0)
 
     async def start(self):
         await self.strategy.initialize()
@@ -278,20 +369,70 @@ class ReplaySession:
 
     async def _housekeeping(self):
         await run_risk_checks(self.order_manager, self.risk_manager, self.market_data, self.max_quote_age)
+        self._collect_fills()
         self.record()
 
-    async def feed(self, quote: QuoteEvent):
-        # Run the periodic checks that fall before this quote. Across a long gap
+    async def feed(self, event: Event):
+        if isinstance(event, TradeEvent):
+            await self.feed_trade(event)
+        else:
+            await self.feed_quote(event)
+
+    async def _advance(self, timestamp: float):
+        # Run the periodic checks that fall before this event. Across a long gap
         # (e.g. overnight) run one check (enough to trip the stale-quote guard)
         # and then skip ahead rather than ticking through every second.
-        while self.next_housekeeping <= quote.timestamp:
+        while self.next_housekeeping <= timestamp:
             self.clock.advance_to(self.next_housekeeping)
             await self._housekeeping()
             self.next_housekeeping += self.housekeeping_interval
-            if quote.timestamp - self.next_housekeeping > 60 * self.housekeeping_interval:
-                self.next_housekeeping = quote.timestamp
-        self.clock.advance_to(quote.timestamp)
+            if timestamp - self.next_housekeeping > 60 * self.housekeeping_interval:
+                self.next_housekeeping = timestamp
+        self.clock.advance_to(timestamp)
+
+    def _mid(self, symbol: str) -> Optional[float]:
+        data = self.market_data.get_market_data(symbol)
+        if not data or not data.get("bid") or not data.get("ask"):
+            return None
+        return (data["bid"] + data["ask"]) / 2
+
+    def _add_markout(self, key: str, side: str, qty: int, price: float, mid: Optional[float]):
+        if mid is None:
+            return
+        edge = (mid - price) if side == "buy" else (price - mid)
+        self._markout_sum[key] += edge * qty
+        self._markout_shares[key] += qty
+
+    def _collect_fills(self):
+        log = self.broker.fill_log
+        while self._fills_seen < len(log):
+            fill_time, symbol, side, qty, price = log[self._fills_seen]
+            self._fills_seen += 1
+            self._add_markout("fill", side, qty, price, self._mid(symbol))
+            for h in MARKOUT_HORIZONS:
+                self._markout_wait.setdefault((symbol, h), deque()).append((fill_time + h, side, qty, price))
+
+    def _resolve_markouts(self, symbol: str, now: float):
+        for h in MARKOUT_HORIZONS:
+            waiting = self._markout_wait.get((symbol, h))
+            while waiting and waiting[0][0] <= now:
+                _, side, qty, price = waiting.popleft()
+                self._add_markout(f"{h:g}s", side, qty, price, self._mid(symbol))
+
+    def markouts(self) -> Dict[str, float]:
+        return {k: self._markout_sum[k] / n for k, n in self._markout_shares.items() if n}
+
+    async def feed_trade(self, trade: TradeEvent):
+        await self._advance(trade.timestamp)
+        await self.broker.on_trade(trade.symbol, trade.price, trade.size)
+        self._collect_fills()
+        self.trade_count += 1
+
+    async def feed_quote(self, quote: QuoteEvent):
+        await self._advance(quote.timestamp)
+        self._resolve_markouts(quote.symbol, quote.timestamp)
         await self.market_data._process_message(quote.symbol, quote.as_quote())
+        self._collect_fills()
         self.quote_count += 1
         self.last_quote_time = quote.timestamp
 
@@ -313,6 +454,8 @@ class ReplaySession:
             start=self.start_time,
             end=self.last_quote_time,
             quote_count=self.quote_count,
+            trade_count=self.trade_count,
+            markouts=self.markouts(),
             orders_placed=len(self.broker.orders),
             fills=self.position_manager.fills,
             equity=self.equity,
@@ -325,20 +468,20 @@ class ReplaySession:
         )
 
 
-def default_symbols(quotes: Iterable[QuoteEvent]) -> List[str]:
+def default_symbols(events: Iterable[Event]) -> List[str]:
     """Every symbol in the data except the SPY benchmark."""
-    return sorted({q.symbol for q in quotes} - {BENCHMARK_SYMBOL})
+    return sorted({e.symbol for e in events} - {BENCHMARK_SYMBOL})
 
 
 async def run_backtest(
-    quotes: Iterable[QuoteEvent],
+    quotes: Iterable[Event],
     config_manager: ConfigManager,
     symbols: Optional[List[str]] = None,
     fill_delay: float = 0.0,
     fee_per_share: float = 0.0,
     housekeeping_interval: float = 1.0,
 ) -> BacktestResult:
-    """Replay `quotes` through the strategy as fast as possible and return the results.
+    """Replay `quotes` (optionally merged with trades) through the strategy as fast as possible.
 
     symbols: which symbols to trade. Defaults to every symbol in the data
         except the SPY benchmark (which still feeds the market-bias signal).
@@ -353,8 +496,8 @@ async def run_backtest(
                             fill_delay=fill_delay, fee_per_share=fee_per_share,
                             housekeeping_interval=housekeeping_interval)
     await session.start()
-    for quote in quotes:
-        await session.feed(quote)
+    for event in quotes:
+        await session.feed(event)
     await session.finish()
     return session.result()
 
@@ -369,6 +512,8 @@ def main(argv=None):
     parser.add_argument("--fee-per-share", type=float, default=0.0, help="commission/fees per share traded")
     parser.add_argument("--equity-csv", help="write the P&L curve to this CSV")
     parser.add_argument("--fills-csv", help="write every fill to this CSV")
+    parser.add_argument("--no-trades", action="store_true",
+                        help="ignore the trades file next to the quotes (fill only on quote crossings)")
     parser.add_argument("--verbose", action="store_true", help="log every order, fill and risk rejection")
     args = parser.parse_args(argv)
 
@@ -377,7 +522,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR,
                         format="%(levelname)s - %(message)s")
 
-    quotes = load_quotes_csv(args.quotes)
+    quotes = load_events(args.quotes, use_trades=not args.no_trades)
     config_manager = ConfigManager(config_file=args.config)
     result = asyncio.run(run_backtest(quotes, config_manager, symbols=args.symbols,
                                       fill_delay=args.latency, fee_per_share=args.fee_per_share))

@@ -58,12 +58,27 @@ class _RecordingOrderManager:
     def __init__(self):
         self.placed = []
         self.cancelled = []
+        self.cancelled_ids = []
+        self.active = {}
 
     async def cancel_all_orders(self, symbol=None):
         self.cancelled.append(symbol)
 
+    async def update_order_status(self, symbol=None):
+        pass
+
+    async def cancel_order(self, order_id):
+        self.cancelled_ids.append(order_id)
+        self.active.pop(order_id, None)
+
+    def get_active_orders(self, symbol=None):
+        return [o for o in self.active.values() if symbol is None or o["symbol"] == symbol]
+
     async def place_limit_order(self, symbol, side, quantity, price):
         self.placed.append((symbol, side, quantity, price))
+        order_id = f"o{len(self.placed)}"
+        self.active[order_id] = {"id": order_id, "symbol": symbol, "side": side,
+                                 "quantity": quantity, "price": price}
 
 
 def make_strategy(bid=99.0, ask=101.0, position=0):
@@ -93,7 +108,6 @@ async def test_refresh_orders_quotes_symmetric_spread_around_mid():
 
     await strategy.refresh_orders("AAPL")
 
-    assert order_manager.cancelled == ["AAPL"]
     assert ("AAPL", "buy", 2, 99.2) in order_manager.placed
     assert ("AAPL", "sell", 2, 100.8) in order_manager.placed
 
@@ -139,3 +153,73 @@ async def test_refresh_orders_does_not_quote_on_stale_data(monkeypatch):
 
     assert order_manager.placed == []
     assert order_manager.cancelled == ["AAPL"]
+
+
+async def test_unchanged_quotes_keep_their_orders_and_queue_place():
+    strategy, order_manager = make_strategy(bid=99.0, ask=101.0)
+
+    await strategy.refresh_orders("AAPL")
+    await strategy.refresh_orders("AAPL")
+
+    assert len(order_manager.placed) == 2
+    assert order_manager.cancelled_ids == []
+
+
+async def test_moved_quote_replaces_only_that_side():
+    strategy, order_manager = make_strategy(bid=99.0, ask=101.0)
+    await strategy.refresh_orders("AAPL")
+    strategy.market_data_service._data = {"bid": 99.5, "ask": 101.0}
+
+    await strategy.refresh_orders("AAPL")
+
+    sides = {o["side"]: o["price"] for o in order_manager.get_active_orders("AAPL")}
+    # mid 100.25, spread 1.5 -> half spread 0.6
+    assert sides == {"buy": 99.65, "sell": 100.85}
+    assert len(order_manager.cancelled_ids) == 2  # both prices moved with the mid
+    assert len(order_manager.get_active_orders("AAPL")) == 2
+
+
+async def test_inventory_skew_shifts_both_quotes_against_the_position(monkeypatch):
+    monkeypatch.setitem(MM_PARAMS, "inventory_skew_bps", 1.0)
+    strategy, _ = make_strategy()
+
+    flat = strategy.quote_prices(99.0, 101.0, 0)
+    long = strategy.quote_prices(99.0, 101.0, 10)    # 5 lots of 2 -> 5 bps = $0.05 lower
+    short = strategy.quote_prices(99.0, 101.0, -10)
+
+    assert flat == (99.2, 100.8)
+    assert long == (99.15, 100.75)
+    assert short == (99.25, 100.85)
+
+
+async def test_quotes_never_cross_and_round_away_from_mid():
+    strategy, _ = make_strategy()
+
+    # Rounding goes outward: 100.005 -/+ 0.05 -> 99.955 / 100.055.
+    assert strategy.quote_prices(100.00, 100.01, 0) == (99.95, 100.06)
+    # A big long skew can't push our ask through the bid.
+    MM_PARAMS["inventory_skew_bps"] = 50.0
+    try:
+        buy, sell = strategy.quote_prices(100.00, 100.04, 100)
+    finally:
+        del MM_PARAMS["inventory_skew_bps"]
+    assert sell >= 100.01 and buy < sell
+
+
+async def test_large_mid_move_requotes_before_the_refresh_timer(monkeypatch):
+    monkeypatch.setitem(MM_PARAMS, "requote_threshold_bps", 2.0)
+    now = [1000.0]
+    strategy, order_manager = make_strategy(bid=99.0, ask=101.0)
+    strategy._now = lambda: now[0]
+
+    await strategy.on_market_data_update("AAPL", {})
+    assert len(order_manager.placed) == 2
+
+    now[0] += 1  # well inside order_refresh_seconds
+    strategy.market_data_service._data = {"bid": 99.01, "ask": 101.01}  # 1 bp: not enough
+    await strategy.on_market_data_update("AAPL", {})
+    assert len(order_manager.placed) == 2
+
+    strategy.market_data_service._data = {"bid": 99.05, "ask": 101.05}  # 5 bps
+    await strategy.on_market_data_update("AAPL", {})
+    assert len(order_manager.placed) == 4

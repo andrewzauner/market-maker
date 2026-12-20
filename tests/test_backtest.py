@@ -95,6 +95,13 @@ async def test_round_trip_through_the_real_strategy(config):
     # status poll, or the cancel before a requote), as it would live.
     assert result.fills[0].timestamp == pytest.approx(T0 + 1.0)
     assert result.fills[1].timestamp == pytest.approx(T0 + 1.5)
+    # Both fills came from the market running through our quotes: each is 6c
+    # worse than the mid when it happened. Only the sell (at +0.5s) has a
+    # quote 1s later; it was still marked at that 100.11 mid.
+    assert result.markouts["fill"] == pytest.approx(-0.06)
+    assert result.markouts["1s"] == pytest.approx(-0.06)
+    assert "5s" not in result.markouts
+    assert "Markout/share" in result.summary()
 
 
 async def test_fees_reduce_realized_pnl(config):
@@ -254,6 +261,13 @@ def test_download_to_csv_writes_chunks_in_order_and_falls_back_to_iex(tmp_path):
             mid = request.start + (request.end - request.start) / 2
             return SimpleNamespace(data={"AAPL": [_alpaca_quote("AAPL", mid, 1.0, 1.01)]})
 
+        def get_stock_trades(self, request):
+            assert request.feed == DataFeed.IEX
+            mid = request.start + (request.end - request.start) / 2
+            return SimpleNamespace(data={"AAPL": [SimpleNamespace(
+                symbol="AAPL", timestamp=mid.replace(tzinfo=timezone.utc), price=1.0, size=100,
+                exchange="V", conditions=["@"])]})
+
     client = _FakeClient()
     path = tmp_path / "quotes.csv"
 
@@ -270,3 +284,29 @@ def test_download_to_csv_writes_chunks_in_order_and_falls_back_to_iex(tmp_path):
     ]
     quotes = load_quotes_csv(str(path))
     assert [q.timestamp for q in quotes] == sorted(q.timestamp for q in quotes)
+
+    from market_maker.backtest import TradeEvent, load_events
+    assert (tmp_path / "quotes.trades.csv").exists()
+    events = load_events(str(path))
+    assert sum(isinstance(e, TradeEvent) for e in events) == 3
+    assert [e.timestamp for e in events] == sorted(e.timestamp for e in events)
+    assert len(load_events(str(path), use_trades=False)) == 3
+
+
+async def test_trade_prints_fill_orders_resting_at_the_touch(config):
+    from market_maker.backtest import TradeEvent
+
+    # Strategy joins the 99.95 / 100.05 market, behind 100 shares on each side.
+    events = [
+        q(0.0, 99.95, 100.05),
+        TradeEvent(T0 + 0.2, "AAPL", 100.05, 60),   # 60 of the 100 ahead of our offer
+        TradeEvent(T0 + 0.3, "AAPL", 100.05, 60),   # last 40 ahead, then 2 for us
+        q(1.5, 99.95, 100.05),
+    ]
+
+    result = await run_backtest(events, config)
+
+    assert [(f.quantity, f.price) for f in result.fills] == [(-2, pytest.approx(100.05))]
+    assert result.trade_count == 2
+    assert result.markouts["fill"] == pytest.approx(0.05)  # half the spread, captured
+    assert result.markouts["1s"] == pytest.approx(0.05)

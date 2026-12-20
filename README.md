@@ -17,11 +17,13 @@ main.py
 ```
 
 On each quote refresh, the strategy:
-1. Takes the current bid/ask and computes a mid price and spread.
-2. Widens/narrows the quoted spread based on `spread_factor` and a configurable minimum (`min_spread_bps`).
+1. Picks up any fills on its resting orders for the symbol, then takes the current bid/ask and computes a mid price and spread.
+2. Widens/narrows the quoted spread based on `spread_factor` and a configurable minimum (`min_spread_bps`), centred on the mid. Optionally the centre moves toward the size-weighted microprice (`microprice_weight`) and against current inventory (`inventory_skew_bps`). Prices round outward to the penny and never cross the market, so both orders rest as maker orders.
 3. Skews buy/sell order sizes based on current inventory (larger orders on the side that reduces your position) and on broad market direction (via SPY).
 4. Runs the resulting order through `RiskManager` (per-symbol limits, total exposure limits, inventory skew limits), which can shrink or reject it.
-5. Cancels old orders for the symbol (applying any shares that filled before the cancel) and places the new ones as `day` limit orders.
+5. Leaves an order alone if it already rests at the new price and size, so it keeps its place in the queue. Otherwise it cancels the old order (applying any shares that filled before the cancel) and places the new one as a `day` limit order.
+
+A symbol is requoted every `order_refresh_seconds`, or straight away when its mid moves `requote_threshold_bps` from where it was last quoted.
 
 Fills are applied to `PositionManager` incrementally, so partially filled orders are counted exactly once. If a daily P&L limit halts trading, every resting order is cancelled and the strategy stops requoting until the next day's reset. Stopping the bot with Ctrl+C also cancels every order it placed before exiting.
 
@@ -81,7 +83,7 @@ This opens a local page at http://localhost:8765. Pick a quote file from `data/`
 - a quotes chart per symbol: the market bid–ask, the bot's own resting bid and ask, and a marker for every fill
 - current positions and a running list of fills
 
-You can pause, change speed mid-run, or stop. "Strategy parameters" lets you change spread factor, order size, requote interval, minimum spread, inventory skew, per-symbol limit, order latency and fees for a run without touching `config.json`. "Download more quotes from Alpaca" fetches another day and time window straight into `data/`. The server only listens on this machine (`--host` to change, `--port`, `--data-dir`, `--no-browser`).
+You can pause, change speed mid-run, or stop. "Strategy parameters" lets you change spread factor, order size, requote interval, minimum spread, inventory price skew, requote-on-move threshold, microprice weight, inventory skew limit, per-symbol limit, order latency and fees for a run without touching `config.json`. "Download more quotes and trades from Alpaca" fetches another day and time window straight into `data/`. The server only listens on this machine (`--host` to change, `--port`, `--data-dir`, `--no-browser`).
 
 ### Get real quote data
 
@@ -91,6 +93,8 @@ Historical quotes come from Alpaca, using the API keys in `config.json` (or the 
 python -m market_maker.download_quotes --symbols AAPL MSFT SPY --start 2026-12-18T15:00:00Z --end 2026-12-18T15:30:00Z --out data/2026-12-18_AAPL_MSFT_SPY.csv
 ```
 
+The downloader also fetches every trade print for the same window into a file next to the quotes (`...csv` -> `...trades.csv`; skip it with `--no-trades`). The backtester and dashboard pick it up automatically. Trades are what let an order resting at the best price fill when someone sells into it. With quotes alone, an order fills only when the whole market moves through it, which leaves out most of a market maker's normal fills and keeps the worst ones.
+
 Quote data is dense: SPY alone sends about 20,000 quotes a minute, so 30 minutes of AAPL, MSFT and SPY is about 730,000 quotes (roughly 40 MB). The download is fetched and written in 5-minute chunks, so memory use stays flat. Include SPY, because the strategy uses it as a market-direction signal. `data/` is git-ignored.
 
 ### Backtest from the command line
@@ -99,7 +103,9 @@ Quote data is dense: SPY alone sends about 20,000 quotes a minute, so 30 minutes
 python -m market_maker.backtest --quotes data/2026-12-18_AAPL_MSFT_SPY.csv --equity-csv equity.csv --fills-csv fills.csv
 ```
 
-The same replay as the dashboard, run as fast as possible, ending with a printed summary: fills, realized and unrealized P&L, max drawdown, peak exposure, and per-symbol activity. It can write the P&L curve and every fill to CSV. Time is simulated, so the refresh throttle, stale-quote guard, 1-second fill polling and daily P&L reset all happen at replayed times. Useful options: `--config` (try different parameters), `--latency 0.05` (order-entry delay in seconds), `--fee-per-share 0.003`, `--symbols AAPL`, and `--verbose` (log every order and risk rejection). Every symbol in the file except SPY is traded by default; SPY only feeds the market-bias signal.
+The same replay as the dashboard, run as fast as possible, ending with a printed summary: fills, realized and unrealized P&L, max drawdown, peak exposure, markouts, and per-symbol activity.
+
+**Markouts** show where the P&L comes from. For every fill, the summary averages the profit per share against the mid at the moment of the fill (the spread captured) and against the mid 1, 5 and 30 seconds later. A positive number at the fill that turns negative a second later means faster traders are picking the quotes off (adverse selection). Positive markouts with a negative total mean the loss comes from inventory held longer than 30 seconds while the price drifts. It can write the P&L curve and every fill to CSV. Time is simulated, so the refresh throttle, stale-quote guard, 1-second fill polling and daily P&L reset all happen at replayed times. Useful options: `--config` (try different parameters), `--latency 0.05` (order-entry delay in seconds), `--fee-per-share 0.003`, `--symbols AAPL`, `--no-trades` (ignore the trades file), and `--verbose` (log every order and risk rejection). Every symbol in the file except SPY is traded by default; SPY only feeds the market-bias signal.
 
 Any CSV with the header `timestamp,symbol,bid,ask,bid_size,ask_size` works. Timestamps can be RFC 3339 or epoch seconds.
 
@@ -125,7 +131,7 @@ Uses `config.json` (or environment variables). With `"debug": false` and real cr
 pytest
 ```
 
-97 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester and downloader, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
+112 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, and the dashboard's replay runner and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
 
 ## Configuration reference
 
@@ -141,12 +147,15 @@ pytest
 | | `order_size` | Base order size before inventory/bias skewing. |
 | | `order_refresh_seconds` | Minimum time between requoting a symbol. |
 | | `min_spread_bps` | Floor on the quoted half-spread, in basis points of mid price. |
+| | `inventory_skew_bps` | Shift both quotes against inventory by this many bps of price per `order_size` shares held: long quotes lower, short quotes higher (default 0 = off). |
+| | `requote_threshold_bps` | Requote a symbol as soon as its mid moves this many bps from where it was last quoted, instead of waiting for `order_refresh_seconds` (default 0 = off). |
+| | `microprice_weight` | How far the quote centre moves from the mid toward the size-weighted microprice, from 0 (mid) to 1 (full microprice) (default 0). |
 | | `market_bias_threshold` / `max_bias_adjustment` | Sensitivity and cap for skewing quotes based on SPY movement. |
 | | `max_quote_age_seconds` | If no valid quote for a symbol arrives for this long, its resting orders are cancelled and it isn't quoted until data resumes (default 15). |
 
 ## Limitations & roadmap
 
 - `strategies/` is an empty placeholder package — there's currently only one strategy (`MarketMakingStrategy` in `market_maker/strategy.py`), not a pluggable strategy interface. Treat the folder as a marker for future work, not working code.
-- The quote-replay backtester has no market impact: the bot's own orders never move the recorded quotes, and fills come from the touch-fill model below (no queue position), so treat its P&L as an estimate, not a forecast.
+- The quote-replay backtester has no market impact: the bot's own orders never move the recorded quotes or trades, and queue position is an estimate (see below), so treat its P&L as an estimate, not a forecast. On 30-minute samples of AAPL and MSFT (Dec 17 and 18, 2026), no combination of the settings here made money reliably. Tight quotes capture 1.5–2¢ a share at the fill and give most or all of it back within a second. Alpaca doesn't pass on exchange maker rebates, and the bot joins the back of every queue.
 - `RiskManager` and `PositionManager` are in-memory only; state doesn't persist across restarts, and on startup `PositionManager` trusts whatever Alpaca reports as the current account state.
-- The simulated broker (`SimulatedTradingClient`) is a simple touch-fill model: an order rests as `new` until the simulated quote crosses it (a buy fills when the ask drops to or below its limit, a sell when the bid reaches or exceeds it). Each quote fills at most its displayed size, so large orders go through `partially_filled`. A resting order that gets crossed fills at its limit; one that is marketable on arrival fills at the quote. There is no queue position, hidden liquidity or market impact, and in `examples/simple_run.py` the prices are a synthetic random walk, so simulated P&L there is only a rough guide. The simulated broker learns quotes from the `market_data` passed to `OrderManager`; without it, simulated orders never fill.
+- The simulated broker (`SimulatedTradingClient`) fills an order in two ways. (1) The quote crosses it: a buy fills when the ask drops to or below its limit, a sell when the bid reaches or exceeds it, up to the displayed size. A resting order fills at its limit; one that is marketable on arrival fills at the quote. (2) A trade print reaches it, when a trades file is replayed. An order that joins the best price waits behind the size already displayed there. That queue shrinks when the displayed size does (cancels) and when trades print at its price. Once the queue ahead is used up, further trades at that price fill the order. An order that improves on the best price fills on the first trade there. Trades off-exchange (FINRA TRF) or with non-book sale conditions (average price, derivatively priced, out of sequence and so on) are ignored. Large orders go through `partially_filled`. There is no hidden liquidity or market impact, and in `examples/simple_run.py` the prices are a synthetic random walk, so simulated P&L there is only a rough guide. The simulated broker learns quotes from the `market_data` passed to `OrderManager`; without it, simulated orders never fill.
