@@ -151,7 +151,7 @@ What 74 symbols over Dec 14-18, 2026 showed (chosen on Dec 14-16, checked on Dec
 
 Scaling the spread to each symbol's volatility removes most of the loss across every minimum spread tried. The quotes stop sitting where fast moves run them over. It doesn't create a dependable profit: the best settings on the first three days ranged from -$95 to +$52 on the last two. Picking symbols by their earlier P&L didn't help either. Names chosen for +3c/share on Dec 14-16 made +0.1-0.3c/share on Dec 17-18, the same as trading all of them. Per-symbol results over 30-minute windows are mostly noise.
 
-`config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum). `config.json` keeps whatever you have set.
+`config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum), with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
 Two other ideas were tested on these 5 days and dropped, because both lost money:
 
@@ -163,6 +163,17 @@ Two other ideas were tested on these 5 days and dropped, because both lost money
 Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange whose book is often wider than the consolidated (SIP) quote and sometimes stale against it. Every backtest above decides from SIP quotes, which a free-plan bot never sees. The live feed is set by `api.data_feed` (`"iex"` by default, `"sip"` with a paid data plan).
 
 `download --feed iex` saves each symbol's IEX quotes next to its SIP file (`AAPL.iex.csv`). `backtest --view iex` and `sweep --view iex` then replay both. The strategy sees only the IEX quotes, as it would live, while fills, markouts and marks use the SIP quotes and trades. This covers two effects: IEX's book can put the "passive" quote somewhere that is really marketable, and it can be stale, so the bot requotes late.
+
+Over Dec 14-18 (74 symbols, `vol_spread_factor` 3, 10 bps minimum), deciding from IEX made fills worse:
+
+| Strategy decides from | `spread_factor` | Markout at fill | 1s | 30s |
+|---|---|---|---|---|
+| SIP | 0.2 | +0.92c | -0.16c | -0.66c |
+| SIP | 0 | +0.88c | -0.21c | -0.70c |
+| IEX | 0.2 | -0.19c | -0.76c | -0.75c |
+| IEX | 0 | +0.33c | -0.35c | -0.46c |
+
+With `spread_factor` 0.2 the bot quotes 10% inside IEX's spread. IEX's spread is often wider than the real one, so that quote often lands at or through the real best price, and fills there lose money. With `spread_factor` 0 the bot never quotes inside IEX's book. That recovers about half a cent a share and costs nothing when deciding from SIP, where the volatility spread already keeps quotes outside the real spread. `config.example.json` uses 0. Total P&L over these days doesn't separate the two (t about 1 either way), because inventory held past 30 seconds swings it by more than the difference.
 
 ### Run a richer standalone backtest
 

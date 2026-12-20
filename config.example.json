@@ -15,7 +15,7 @@
         "max_inventory_skew": 1
     },
     "market_making": {
-        "spread_factor": 0.2,
+        "spread_factor": 0,
         "order_size": 2,
         "order_refresh_seconds": 10,
         "min_spread_bps": 10,
