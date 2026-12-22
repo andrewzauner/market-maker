@@ -257,14 +257,20 @@ class MarketMakingStrategy:
 
         An order already resting at that price and size is left alone, so it
         keeps its place in the queue; anything else on that side is cancelled.
+        If an old order can't be cancelled, no new one is placed until it is
+        gone, so failing cancels can't pile up live orders on one side.
         """
         keep = None
+        clear = True
         for order in self.order_manager.get_active_orders(symbol):
             if order["side"] != side:
                 continue
-            if keep is None and quantity and order["price"] == price and order["quantity"] == quantity:
+            if (keep is None and quantity and order["price"] == price and order["quantity"] == quantity
+                    and not order.get("cancel_requested")):
                 keep = order
-            else:
-                await self.order_manager.cancel_order(order["id"])
-        if keep is None and quantity > 0:
+            elif await self.order_manager.cancel_order(order["id"]) is False:
+                clear = False
+        if not clear:
+            logger.warning(f"Old {side} order for {symbol} is still open; not placing another yet")
+        elif keep is None and quantity > 0:
             await self.order_manager.place_limit_order(symbol, side, quantity, price)

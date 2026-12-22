@@ -1,6 +1,8 @@
 """Housekeeping shared by the live loop (main.py) and the backtester."""
 
+import asyncio
 import logging
+import time
 
 logger = logging.getLogger("MarketMaker")
 
@@ -39,13 +41,31 @@ async def run_risk_checks(order_manager, risk_manager, market_data_service,
     return trading_allowed
 
 
-async def shutdown(order_manager, market_data_service, market_data_task=None):
-    """Cancel every order the bot placed and stop market data."""
+async def shutdown(order_manager, market_data_service, market_data_task=None,
+                   timeout: float = 15, poll_seconds: float = 0.5):
+    """Cancel every order the bot placed and stop market data.
+
+    Keeps retrying until the broker confirms every order is finished, for up to
+    `timeout` seconds, then logs whatever may still be live.
+    """
     logger.info("Shutting down: cancelling all open orders")
+    order_manager.stop_accepting_orders()
+    deadline = time.monotonic() + timeout
     try:
-        await order_manager.cancel_all_orders()
+        while order_manager.has_open_orders():
+            await order_manager.cancel_all_orders()
+            if not order_manager.has_open_orders():
+                break
+            if time.monotonic() >= deadline:
+                left = [f"{o['side']} {o['quantity']} {o['symbol']} @ ${o['price']:.2f} (id {o['id']})"
+                        for o in order_manager.get_active_orders()]
+                logger.error("Orders may still be live at the broker, check them there: "
+                             + (", ".join(left) or "a submission that never got an answer"))
+                break
+            await asyncio.sleep(poll_seconds)
     except Exception as e:
         logger.error(f"Error cancelling orders during shutdown: {e}")
-    market_data_service.stop()
-    if market_data_task is not None:
-        market_data_task.cancel()
+    finally:
+        market_data_service.stop()
+        if market_data_task is not None:
+            market_data_task.cancel()
