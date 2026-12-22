@@ -78,6 +78,17 @@ class QuoteEvent:
 
 
 @dataclass(slots=True)
+class ViewQuoteEvent(QuoteEvent):
+    """A quote from the feed the strategy watches, when that isn't the market orders fill against.
+
+    Alpaca's free plan streams only IEX quotes live, so a bot on it decides
+    from IEX's book while its orders trade in the whole market. Replaying
+    these alongside the SIP quotes reproduces that: the strategy sees only
+    these, and fills, markouts and marks use the SIP quotes.
+    """
+
+
+@dataclass(slots=True)
 class TradeEvent:
     timestamp: float
     symbol: str
@@ -100,13 +111,13 @@ def _parse_timestamp(value: str) -> float:
         return parse_alpaca_timestamp(value)
 
 
-def load_quotes_csv(path: str) -> List[QuoteEvent]:
+def load_quotes_csv(path: str, event_type=QuoteEvent) -> List[QuoteEvent]:
     """Read quotes from CSV, sorted by time (stable for equal timestamps)."""
     quotes = []
     with open(path, newline="") as f:
         for line_no, row in enumerate(csv.DictReader(f), start=2):
             try:
-                quotes.append(QuoteEvent(
+                quotes.append(event_type(
                     timestamp=_parse_timestamp(row["timestamp"]),
                     symbol=row["symbol"].strip(),
                     bid=float(row["bid"]),
@@ -145,15 +156,22 @@ def load_trades_csv(path: str) -> List[TradeEvent]:
 Event = Union[QuoteEvent, TradeEvent]
 
 
-def load_events(quotes_path: str, use_trades: bool = True) -> List[Event]:
-    """Quotes, merged in time order with the trades file next to them if there is one."""
-    quotes = load_quotes_csv(quotes_path)
+def load_events(quotes_path: str, use_trades: bool = True, view_path: Optional[str] = None) -> List[Event]:
+    """Quotes, merged in time order with the trades file next to them if there is one.
+
+    view_path: quotes the strategy should decide from instead (e.g. IEX),
+    replayed as ViewQuoteEvents; see ``ViewQuoteEvent``.
+    """
+    streams = [load_quotes_csv(quotes_path)]
+    if view_path:
+        streams.append(load_quotes_csv(view_path, ViewQuoteEvent))
     trades_path = trades_path_for(quotes_path)
-    if not use_trades or not os.path.exists(trades_path):
-        return quotes
-    trades = load_trades_csv(trades_path)
-    # A quote and a trade with the same timestamp: the quote goes first.
-    return list(heapq.merge(quotes, trades, key=lambda e: e.timestamp))
+    if use_trades and os.path.exists(trades_path):
+        streams.append(load_trades_csv(trades_path))
+    if len(streams) == 1:
+        return streams[0]
+    # Equal timestamps keep this order: market quote, view quote, trade.
+    return list(heapq.merge(*streams, key=lambda e: e.timestamp))
 
 
 class ReplayClock:
@@ -322,6 +340,7 @@ class ReplaySession:
         fill_delay: float = 0.0,
         fee_per_share: float = 0.0,
         housekeeping_interval: float = 1.0,
+        view_symbols: Optional[Iterable[str]] = None,
     ):
         if not symbols:
             raise ValueError("no symbols to trade (data only contains the SPY benchmark?)")
@@ -335,7 +354,13 @@ class ReplaySession:
         # debug=True only selects the simulated data source, which is never
         # started: quotes are pushed in by feed() instead.
         self.market_data = MarketDataService({}, symbols, debug=True, clock=self.clock)
-        self.broker = SimulatedTradingClient(market_data=self.market_data, fill_delay=fill_delay,
+        # With view quotes the strategy sees one feed (market_data) and the
+        # simulated exchange another (book); otherwise they are the same.
+        self.view_symbols = set(view_symbols or ())
+        self.book = (MarketDataService({}, symbols, debug=True, clock=self.clock)
+                     if self.view_symbols else self.market_data)
+        self.view_quote_count = 0
+        self.broker = SimulatedTradingClient(market_data=self.book, fill_delay=fill_delay,
                                              clock=self.clock)
         self.order_manager = OrderManager({}, self.position_manager, client=self.broker, clock=self.clock)
         self.risk_manager = RiskManager(config_manager, self.position_manager, clock=self.clock)
@@ -363,8 +388,8 @@ class ReplaySession:
         self.equity.append(EquityPoint(
             timestamp=self.clock(),
             realized_pnl=self.position_manager.realized_pnl,
-            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.market_data),
-            gross_exposure=self.position_manager.get_total_position_value(self.market_data),
+            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.book),
+            gross_exposure=self.position_manager.get_total_position_value(self.book),
         ))
 
     async def _housekeeping(self):
@@ -391,7 +416,7 @@ class ReplaySession:
         self.clock.advance_to(timestamp)
 
     def _mid(self, symbol: str) -> Optional[float]:
-        data = self.market_data.get_market_data(symbol)
+        data = self.book.get_market_data(symbol)
         if not data or not data.get("bid") or not data.get("ask"):
             return None
         return (data["bid"] + data["ask"]) / 2
@@ -431,7 +456,15 @@ class ReplaySession:
     async def feed_quote(self, quote: QuoteEvent):
         await self._advance(quote.timestamp)
         self._resolve_markouts(quote.symbol, quote.timestamp)
-        await self.market_data._process_message(quote.symbol, quote.as_quote())
+        if isinstance(quote, ViewQuoteEvent):
+            await self.market_data._process_message(quote.symbol, quote.as_quote())
+            self._collect_fills()
+            self.view_quote_count += 1
+            return
+        await self.book._process_message(quote.symbol, quote.as_quote())
+        if self.book is not self.market_data and quote.symbol not in self.view_symbols:
+            # No separate view of this one (e.g. the SPY benchmark): the strategy sees it as is.
+            await self.market_data._process_message(quote.symbol, quote.as_quote())
         self._collect_fills()
         self.quote_count += 1
         self.last_quote_time = quote.timestamp
@@ -461,7 +494,7 @@ class ReplaySession:
             equity=self.equity,
             final_positions=self.position_manager.get_positions(),
             realized_pnl=self.position_manager.realized_pnl,
-            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.market_data),
+            unrealized_pnl=self.position_manager.get_total_unrealized_pnl(self.book),
             total_fees=self.position_manager.total_fees,
             halted=not self.risk_manager.trading_allowed,
             per_symbol=per_symbol,
@@ -492,9 +525,10 @@ async def run_backtest(
     quotes = list(quotes)
     if not quotes:
         raise ValueError("no quotes to replay")
+    view_symbols = {e.symbol for e in quotes if isinstance(e, ViewQuoteEvent)}
     session = ReplaySession(config_manager, symbols or default_symbols(quotes), quotes[0].timestamp,
                             fill_delay=fill_delay, fee_per_share=fee_per_share,
-                            housekeeping_interval=housekeeping_interval)
+                            housekeeping_interval=housekeeping_interval, view_symbols=view_symbols)
     await session.start()
     for event in quotes:
         await session.feed(event)

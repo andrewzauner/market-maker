@@ -45,7 +45,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from market_maker.config_manager import ConfigManager, deep_merge
@@ -55,6 +55,7 @@ from market_maker.download_quotes import (CSV_FIELDS, _download, fetch_quotes, m
 logger = logging.getLogger("MarketMaker")
 
 ROOT = os.path.join("data", "universe")
+DEFAULT_DB = os.path.join("data", "market_maker.db")
 BENCHMARK = "SPY"
 BENCHMARK_FILE = "_SPY_1s.csv"
 EASTERN = ZoneInfo("America/New_York")
@@ -94,10 +95,19 @@ def list_days(root: str) -> List[str]:
     return sorted(d for d in os.listdir(root) if _is_day(d) and os.path.isdir(os.path.join(root, d)))
 
 
+VIEW_FEEDS = ("iex",)
+
+
+def view_path(root: str, day: str, symbol: str, feed: str) -> str:
+    """Where a symbol's quotes from another feed (what a live bot on that feed sees) are kept."""
+    return os.path.join(root, day, f"{symbol}.{feed}.csv")
+
+
 def list_symbols(root: str, day: str) -> List[str]:
     folder = day_dir(root, day)
+    side_files = (".trades.csv",) + tuple(f".{feed}.csv" for feed in VIEW_FEEDS)
     return sorted(f[:-4] for f in os.listdir(folder)
-                  if f.endswith(".csv") and not f.endswith(".trades.csv") and not f.startswith("_"))
+                  if f.endswith(".csv") and not f.endswith(side_files) and not f.startswith("_"))
 
 
 def _is_day(text: str) -> bool:
@@ -220,13 +230,27 @@ def _init_download_worker(api_config: dict, per_minute: int):
 
 
 def _download_in_worker(fn_name: str, *args):
-    return {"download_benchmark": download_benchmark, "download_symbol": download_symbol}[fn_name](
-        _worker_client, *args)
+    fns = {"download_benchmark": download_benchmark, "download_symbol": download_symbol,
+           "download_view_symbol": download_view_symbol}
+    return fns[fn_name](_worker_client, *args)
+
+
+def download_view_symbol(client, day: str, symbol: str, start: datetime, end: datetime, path: str,
+                         feed: str = "iex") -> int:
+    """One symbol's quotes from `feed` alone (no trades: fills still come from the SIP prints)."""
+    part = os.path.join(os.path.dirname(path), "_partial", os.path.basename(path))
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    rows = _download(client, [symbol], start, end, part, feed, timedelta(minutes=10), None, trades=False)
+    if rows == 0:
+        os.remove(part)
+        return 0
+    os.replace(part, path)
+    return rows
 
 
 def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[str],
                       start_et: str = "10:00", end_et: str = "10:30", root: str = ROOT,
-                      workers: int = 6, client=None, log=print) -> Dict[str, int]:
+                      workers: int = 6, client=None, log=print, feed: str = "sip") -> Dict[str, int]:
     """Download every (day, symbol) not already on disk. Returns quote counts by "day/symbol".
 
     A symbol or day with no quotes (a holiday, a delisted ticker) is skipped
@@ -243,12 +267,15 @@ def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[s
             continue
         os.makedirs(day_dir(root, day), exist_ok=True)
         bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
-        if not os.path.exists(bench):
+        if feed == "sip" and not os.path.exists(bench):
             jobs.append((download_benchmark, day, BENCHMARK, start, end, bench))
         for symbol in symbols:
-            path = quotes_path(root, day, symbol)
+            if feed == "sip":
+                path, fn = quotes_path(root, day, symbol), download_symbol
+            else:
+                path, fn = view_path(root, day, symbol, feed), download_view_symbol
             if not os.path.exists(path):
-                jobs.append((download_symbol, day, symbol, start, end, path))
+                jobs.append((fn, day, symbol, start, end, path))
 
     counts: Dict[str, int] = {}
     workers = max(1, workers)
@@ -363,15 +390,53 @@ def market_stats(events: Iterable, symbol: str, max_gap: float = 5.0) -> dict:
 
 # --- batch backtest -------------------------------------------------------------
 
-def load_symbol_day(root: str, day: str, symbol: str, use_trades: bool = True) -> list:
-    """The symbol's quotes and trades merged with the day's benchmark, in time order."""
+def load_symbol_day(root: str, day: str, symbol: str, use_trades: bool = True,
+                    view: Optional[str] = None) -> list:
+    """The symbol's quotes and trades merged with the day's benchmark, in time order.
+
+    view: also replay this feed's quotes (e.g. "iex") as what the strategy
+    sees; fills and marks still use the SIP quotes and trades.
+    """
     from market_maker.backtest import load_events, load_quotes_csv
 
-    events = load_events(quotes_path(root, day, symbol), use_trades=use_trades)
+    view_file = None
+    if view:
+        view_file = view_path(root, day, symbol, view)
+        if not os.path.exists(view_file):
+            raise FileNotFoundError(f"no {view.upper()} quotes for {symbol} on {day}; "
+                                    f"run: download --feed {view}")
+    events = load_events(quotes_path(root, day, symbol), use_trades=use_trades, view_path=view_file)
     bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
     if symbol != BENCHMARK and os.path.exists(bench):
         events = list(heapq.merge(events, load_quotes_csv(bench), key=lambda e: e.timestamp))
     return events
+
+
+def load_day(root: str, day: str, symbols: Sequence[str], view: Optional[str] = None,
+             use_trades: bool = True) -> list:
+    """Several symbols' quotes and trades for one day, with the benchmark once, in time order."""
+    from market_maker.backtest import load_events, load_quotes_csv
+
+    streams = []
+    for symbol in symbols:
+        view_file = view_path(root, day, symbol, view) if view else None
+        if view_file and not os.path.exists(view_file):
+            raise FileNotFoundError(f"no {view.upper()} quotes for {symbol} on {day}")
+        streams.append(load_events(quotes_path(root, day, symbol), use_trades=use_trades, view_path=view_file))
+    bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
+    if BENCHMARK not in symbols and os.path.exists(bench):
+        streams.append(load_quotes_csv(bench))
+    return list(heapq.merge(*streams, key=lambda e: e.timestamp))
+
+
+def describe_days(root: str = ROOT) -> List[dict]:
+    """Each downloaded day: how many symbols it has, and how many with IEX quotes too."""
+    out = []
+    for day in list_days(root):
+        names = os.listdir(day_dir(root, day))
+        out.append({"day": day, "symbols": len(list_symbols(root, day)),
+                    "iex": sum(1 for n in names if n.endswith(".iex.csv"))})
+    return out
 
 
 def run_one(job: dict) -> List[dict]:
@@ -387,7 +452,8 @@ def run_one(job: dict) -> List[dict]:
     root, day, symbol = job["root"], job["day"], job["symbol"]
     base = {"day": day, "symbol": symbol}
     try:
-        events = load_symbol_day(root, day, symbol, use_trades=job.get("use_trades", True))
+        events = load_symbol_day(root, day, symbol, use_trades=job.get("use_trades", True),
+                                 view=job.get("view"))
         base.update(market_stats(events, symbol))
     except Exception as e:
         return [{**base, "config_id": i, "error": f"{type(e).__name__}: {e}"}
@@ -413,35 +479,63 @@ def run_one(job: dict) -> List[dict]:
             "pnl": round(result.total_pnl, 4),
             "fees": round(result.total_fees, 4),
             "max_drawdown": round(result.max_drawdown, 4),
+            "peak_exposure": round(result.peak_gross_exposure, 2),
             "end_position": result.final_positions.get(symbol, 0),
             "halted": result.halted,
             **{f"markout_{k}": round(v * 100, 3) for k, v in result.markouts.items()},  # cents/share
             "seconds": round(time.perf_counter() - started, 2),
         })
+        if job.get("curve"):
+            row["curve"] = sample_curve(result.equity)
         rows.append(row)
     return rows
+
+
+CURVE_STEP = 10  # seconds between the points of a run's portfolio curve
+
+
+def sample_curve(equity, step: int = CURVE_STEP) -> List[list]:
+    """[[time, total P&L, gross exposure], ...]: the last equity point in each `step`-second bucket."""
+    buckets = {}
+    for p in equity:
+        buckets[int(p.timestamp // step * step)] = [round(p.total_pnl, 4), round(p.gross_exposure, 2)]
+    return [[t, *v] for t, v in sorted(buckets.items())]
 
 
 RESULT_FIELDS = [
     "config_id", "day", "symbol", "price", "spread_cents", "spread_bps", "one_tick_pct", "touch_shares",
     "quotes_per_min", "lit_shares_per_min", "lit_dollars_per_min", "turnover_per_min", "vol_bps_1m",
     "spread_to_vol", "quotes", "trades", "orders", "fills", "shares", "realized_pnl", "unrealized_pnl",
-    "pnl", "fees", "max_drawdown", "end_position", "halted", "markout_fill", "markout_1s",
+    "pnl", "fees", "max_drawdown", "peak_exposure", "end_position", "halted", "markout_fill", "markout_1s",
     "markout_5s", "markout_30s", "seconds", "error",
 ]
 
 
 def run_universe(config: dict, root: str = ROOT, days: Optional[Sequence[str]] = None,
                  symbols: Optional[Sequence[str]] = None, latency: float = 0.0, fee_per_share: float = 0.0,
-                 use_trades: bool = True, workers: Optional[int] = None, log=print) -> List[dict]:
-    """Backtest every (day, symbol) on disk in parallel; one result row each."""
-    return run_configs([config], root, days, symbols, latency, fee_per_share, use_trades, workers, log)
+                 use_trades: bool = True, workers: Optional[int] = None, log=print,
+                 view: Optional[str] = None, **kwargs) -> List[dict]:
+    """Backtest every (day, symbol) on disk in parallel; one result row each.
+
+    kwargs: curve, progress and should_stop, as for run_configs.
+    """
+    return run_configs([config], root, days, symbols, latency, fee_per_share, use_trades, workers, log, view,
+                       **kwargs)
 
 
 def run_configs(configs: Sequence[dict], root: str = ROOT, days: Optional[Sequence[str]] = None,
                 symbols: Optional[Sequence[str]] = None, latency: float = 0.0, fee_per_share: float = 0.0,
-                use_trades: bool = True, workers: Optional[int] = None, log=print) -> List[dict]:
-    """Backtest every (day, symbol) under every config; rows carry the config's index as config_id."""
+                use_trades: bool = True, workers: Optional[int] = None, log=print,
+                view: Optional[str] = None, curve: bool = False,
+                progress: Optional[Callable[[int, int], None]] = None,
+                should_stop: Optional[Callable[[], bool]] = None) -> List[dict]:
+    """Backtest every (day, symbol) under every config; rows carry the config's index as config_id.
+
+    curve: give each row a 10-second P&L/exposure curve (see portfolio_summary).
+    progress(done, total) is called as replays finish; once should_stop()
+    returns true, replays not yet started are cancelled and the rows so far
+    are returned.
+    """
     days = list(days or list_days(root))
     jobs = []
     for day in days:
@@ -449,7 +543,8 @@ def run_configs(configs: Sequence[dict], root: str = ROOT, days: Optional[Sequen
         for symbol in (symbols or available):
             if symbol in available:
                 jobs.append({"root": root, "day": day, "symbol": symbol, "configs": list(configs),
-                             "latency": latency, "fee_per_share": fee_per_share, "use_trades": use_trades})
+                             "latency": latency, "fee_per_share": fee_per_share, "use_trades": use_trades,
+                             "view": view, "curve": curve})
     if not jobs:
         raise ValueError(f"no data under {root} for those days/symbols; run the download first")
     # Big symbols first, so the long replays don't start last and leave cores idle.
@@ -457,16 +552,29 @@ def run_configs(configs: Sequence[dict], root: str = ROOT, days: Optional[Sequen
 
     rows: List[dict] = []
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
+    stop = should_stop or (lambda: False)
     if workers == 1:
-        for job in jobs:
+        for i, job in enumerate(jobs, start=1):
+            if stop():
+                break
             rows.extend(run_one(job))
+            if progress:
+                progress(i, len(jobs))
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(run_one, job) for job in jobs]
             for i, future in enumerate(as_completed(futures), start=1):
+                if future.cancelled():
+                    continue
                 rows.extend(future.result())
+                if progress:
+                    progress(i, len(jobs))
                 if i % 25 == 0 or i == len(jobs):
                     log(f"  {i}/{len(jobs)} symbol-days done")
+                if stop():
+                    for f in futures:
+                        f.cancel()
+                    break
     rows.sort(key=lambda r: (r["config_id"], r["day"], r["symbol"]))
     return rows
 
@@ -628,13 +736,182 @@ def summarize_sweep(rows: List[dict], combos: List[Dict[str, object]], train_day
             line[f"{label}_cents_per_share"] = round(pnl / shares * 100, 3) if shares else None
             line[f"{label}_symbols_up"] = sum(1 for v in symbols.values() if v["pnl"] > 0)
             line[f"{label}_symbols"] = len(symbols)
+            line[f"{label}_t"] = t_stat([r["pnl"] or 0 for r in picked])
         out.append(line)
     return out
 
 
+def rolling_walk_forward(rows: List[dict], combos: List[Dict[str, object]], lookback: int) -> dict:
+    """Each day, trade the config that made the most over the previous `lookback` days.
+
+    This is how settings would really be chosen: from recent results only,
+    then lived with for a day. Returns the day-by-day choices and the
+    combined P&L of those choices, next to the best single config in
+    hindsight (which no one could have picked in advance).
+    """
+    days = sorted({r["day"] for r in rows})
+    if not 0 < lookback < len(days):
+        raise ValueError(f"lookback must be between 1 and {len(days) - 1} days")
+    daily: Dict[tuple, float] = {}
+    by_cfg_day: Dict[tuple, List[float]] = {}
+    for r in rows:
+        if r.get("error") or r.get("pnl") is None:
+            continue
+        key = (int(r["config_id"]), r["day"])
+        daily[key] = daily.get(key, 0.0) + r["pnl"]
+        by_cfg_day.setdefault(key, []).append(r["pnl"])
+    steps, chosen_values = [], []
+    for i in range(lookback, len(days)):
+        window = days[i - lookback:i]
+        best = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in window))
+        pnl = daily.get((best, days[i]), 0.0)
+        steps.append({"day": days[i], "config_id": best, "params": combos[best], "pnl": round(pnl, 2)})
+        chosen_values.extend(by_cfg_day.get((best, days[i]), []))
+    test_days = days[lookback:]
+    hindsight = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in test_days))
+    return {
+        "steps": steps,
+        "pnl": round(sum(s["pnl"] for s in steps), 2),
+        "t": t_stat(chosen_values),
+        "hindsight": {"config_id": hindsight, "params": combos[hindsight],
+                      "pnl": round(sum(daily.get((hindsight, d), 0.0) for d in test_days), 2)},
+    }
+
+
+def t_stat(values: Sequence[float]) -> Optional[float]:
+    """Mean over its standard error: how many standard errors the total is from zero.
+
+    Each value is one symbol-day. Symbols on the same day share the market's
+    moves, so the true uncertainty is somewhat larger; treat |t| below ~2 as
+    no evidence either way.
+    """
+    if len(values) < 2:
+        return None
+    sd = statistics.stdev(values)
+    return round(statistics.fmean(values) / (sd / math.sqrt(len(values))), 2) if sd else None
+
+
+def combine_curves(curves: Sequence[List[list]]) -> List[list]:
+    """Add up several symbols' [[time, P&L, exposure], ...] curves into one portfolio curve.
+
+    Each symbol holds its last value between its own points (and 0 before its
+    first), so the sum at each time is what the whole book showed then.
+    """
+    times = sorted({p[0] for c in curves for p in c})
+    total = [[t, 0.0, 0.0] for t in times]
+    for c in curves:
+        j, last = 0, (0.0, 0.0)
+        for point in total:
+            while j < len(c) and c[j][0] <= point[0]:
+                last = (c[j][1], c[j][2])
+                j += 1
+            point[1] += last[0]
+            point[2] += last[1]
+    return [[t, round(p, 4), round(e, 2)] for t, p, e in total]
+
+
+def portfolio_summary(rows: List[dict], bankroll: float) -> dict:
+    """Totals for trading every symbol in `rows` at once, from a starting bankroll.
+
+    Days run back to back: each day's P&L adds to the bankroll the next starts
+    with. With curves (run_configs(curve=True)) the drawdown and the capital
+    in use are measured on the whole book at once; without them, peak
+    exposure is the sum of each symbol's own peak, an upper bound.
+    """
+    ok = [r for r in rows if not r.get("error")]
+    days = []
+    for day in sorted({r["day"] for r in ok}):
+        day_rows = [r for r in ok if r["day"] == day]
+        curves = [r["curve"] for r in day_rows if r.get("curve")]
+        curve = combine_curves(curves) if curves else []
+        peak, dd = 0.0, 0.0
+        for _, pnl, _ in curve:
+            peak = max(peak, pnl)
+            dd = max(dd, peak - pnl)
+        days.append({
+            "day": day,
+            "pnl": round(sum(r["pnl"] or 0 for r in day_rows), 2),
+            "shares": sum(r["shares"] or 0 for r in day_rows),
+            "fills": sum(r["fills"] or 0 for r in day_rows),
+            "symbols": len(day_rows),
+            "up_symbols": sum(1 for r in day_rows if (r["pnl"] or 0) > 0),
+            "max_drawdown": round(dd, 2) if curve else None,
+            "peak_exposure": round(max((p[2] for p in curve), default=0.0) if curve
+                                   else sum(r.get("peak_exposure") or 0 for r in day_rows), 2),
+            "curve": curve,
+        })
+
+    # The whole run as one account: bankroll, plus each day's P&L in turn.
+    equity, high, max_dd, max_dd_pct = bankroll, bankroll, 0.0, 0.0
+    for d in days:
+        start = equity
+        path = [p[1] for p in d["curve"]] or [d["pnl"]]
+        for pnl in path + [d["pnl"]]:
+            value = start + pnl
+            high = max(high, value)
+            max_dd = max(max_dd, high - value)
+            if high > 0:
+                max_dd_pct = max(max_dd_pct, (high - value) / high * 100)
+        equity = start + d["pnl"]
+        d["ending_bankroll"] = round(equity, 2)
+
+    total = sum(d["pnl"] for d in days)
+    shares = sum(d["shares"] for d in days)
+    peak_exposure = max((d["peak_exposure"] for d in days), default=0.0)
+    daily = [d["pnl"] for d in days]
+    return {
+        "bankroll": bankroll,
+        "total_pnl": round(total, 2),
+        "ending_bankroll": round(bankroll + total, 2),
+        "return_pct": round(total / bankroll * 100, 4) if bankroll else None,
+        "days": days,
+        "day_count": len(days),
+        "up_days": sum(1 for v in daily if v > 0),
+        "best_day": max(days, key=lambda d: d["pnl"])["day"] if days else None,
+        "best_day_pnl": max(daily, default=0.0),
+        "worst_day": min(days, key=lambda d: d["pnl"])["day"] if days else None,
+        "worst_day_pnl": min(daily, default=0.0),
+        "avg_day_pnl": round(total / len(days), 2) if days else 0.0,
+        "t_days": t_stat(daily),
+        "max_drawdown": round(max_dd, 2),
+        "max_drawdown_pct": round(max_dd_pct, 4),
+        "peak_exposure": round(peak_exposure, 2),
+        "peak_exposure_pct": round(peak_exposure / bankroll * 100, 2) if bankroll else None,
+        "exposure_measured": all(d["curve"] for d in days),
+        "shares": shares,
+        "fills": sum(d["fills"] for d in days),
+        "cents_per_share": round(total / shares * 100, 3) if shares else None,
+        "symbols": len({r["symbol"] for r in ok}),
+        "replays": len(rows),
+        "errors": len(rows) - len(ok),
+    }
+
+
+def format_portfolio(summary: dict) -> str:
+    s = summary
+    pct = lambda v: "-" if v is None else f"{v:+.3f}%"
+    lines = [
+        f"Starting bankroll  ${s['bankroll']:,.2f}",
+        f"Total P&L          ${s['total_pnl']:,.2f} ({pct(s['return_pct'])} on the bankroll)",
+        f"Ending bankroll    ${s['ending_bankroll']:,.2f}",
+        f"Days               {s['day_count']} ({s['up_days']} up), average ${s['avg_day_pnl']:,.2f}/day"
+        + (f", t = {s['t_days']:.2f}" if s["t_days"] is not None else ""),
+        f"Max drawdown       ${s['max_drawdown']:,.2f} ({s['max_drawdown_pct']:.3f}% from the high)",
+        f"Peak capital used  ${s['peak_exposure']:,.2f}"
+        + (f" ({s['peak_exposure_pct']:.0f}% of the bankroll)" if s["peak_exposure_pct"] is not None else "")
+        + ("" if s["exposure_measured"] else " (upper bound)"),
+        "",
+        f"{'Day':<12}{'P&L':>11}{'Bankroll':>14}{'Shares':>9}{'Symbols up':>12}{'Peak used':>12}",
+    ]
+    for d in s["days"]:
+        lines.append(f"{d['day']:<12}{d['pnl']:>11,.2f}{d['ending_bankroll']:>14,.2f}{int(d['shares']):>9}"
+                     f"{d['up_symbols']:>6}/{d['symbols']:<5}{d['peak_exposure']:>12,.0f}")
+    return "\n".join(lines)
+
+
 def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
     lines = ["  ".join(f"{p:>14}" for p in params) +
-             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}"]
+             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}{'Test t':>8}"]
     for line in sorted(summary, key=lambda l: l["train_pnl"], reverse=True):
         def cps(v):
             return f"{v:7.2f}" if v is not None else f"{'-':>7}"
@@ -642,7 +919,8 @@ def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
                      f"{line['train_pnl']:>11.2f}{cps(line['train_cents_per_share'])}"
                      f"{line['train_symbols_up']:>4}/{line['train_symbols']:<2}"
                      f"{line['test_pnl']:>11.2f}{cps(line['test_cents_per_share'])}"
-                     f"{line['test_symbols_up']:>4}/{line['test_symbols']:<2}")
+                     f"{line['test_symbols_up']:>4}/{line['test_symbols']:<2}"
+                     + (f"{line['test_t']:>8.2f}" if line.get("test_t") is not None else f"{'-':>8}"))
     return "\n".join(lines)
 
 
@@ -652,8 +930,18 @@ RISK_KEYS = {"max_position_size", "max_position_per_symbol", "max_daily_loss", "
              "max_inventory_skew"}
 
 
+ACCOUNT_KEYS = {"starting_bankroll"}
+
+
+def section_for_key(key: str) -> str:
+    """Which config section a flat parameter name lives in."""
+    if key in ACCOUNT_KEYS:
+        return "account"
+    return "risk_parameters" if key in RISK_KEYS else "market_making"
+
+
 def _section_for(key: str, value) -> dict:
-    return {"risk_parameters" if key in RISK_KEYS else "market_making": {key: value}}
+    return {section_for_key(key): {key: value}}
 
 
 def _parse_value(text: str):
@@ -701,6 +989,9 @@ def main(argv=None):
     d.add_argument("--symbols", nargs="+", default=DEFAULT_UNIVERSE)
     d.add_argument("--root", default=ROOT)
     d.add_argument("--workers", type=int, default=6, help="parallel download processes")
+    d.add_argument("--feed", choices=("sip",) + VIEW_FEEDS, default="sip",
+                   help="sip (default): quotes and trades to trade against; iex: just IEX quotes, "
+                        "what a live bot on Alpaca's free plan sees (for backtest --view iex)")
     d.add_argument("--config", default="config.json", help="for the API keys")
 
     b = sub.add_parser("backtest", help="backtest every downloaded (symbol, day) in parallel")
@@ -713,9 +1004,15 @@ def main(argv=None):
     b.add_argument("--latency", type=float, default=0.2, help="order-entry latency, seconds (default 0.2)")
     b.add_argument("--fee-per-share", type=float, default=0.0)
     b.add_argument("--no-trades", action="store_true")
+    b.add_argument("--view", choices=VIEW_FEEDS,
+                   help="the strategy decides from this feed's quotes (as live on the free plan); fills use SIP")
     b.add_argument("--workers", type=int, help="processes (default: cores - 1)")
     b.add_argument("--out", default=os.path.join(ROOT, "results.csv"))
     b.add_argument("--sort", default="pnl", help="column to sort the summary by")
+    b.add_argument("--bankroll", type=float,
+                   help="starting capital to measure returns against (default: account.starting_bankroll)")
+    b.add_argument("--db", default=DEFAULT_DB, help="SQLite file the run is saved to (default %(default)s)")
+    b.add_argument("--no-db", action="store_true", help="don't save the run to the database")
 
     w = sub.add_parser("sweep", help="try a grid of parameters; choose on early days, check on later ones")
     w.add_argument("--grid", type=_parse_grid, action="append", required=True, metavar="KEY=V1,V2,...",
@@ -725,11 +1022,15 @@ def main(argv=None):
     w.add_argument("--config", default="config.json", help="base parameters")
     w.add_argument("--set", dest="overrides", type=_parse_override, action="append", default=[],
                    metavar="KEY=VALUE", help="fixed override on top of the base config (repeatable)")
+    w.add_argument("--days", nargs="+", help="only these days (default: all downloaded)")
     w.add_argument("--symbols", nargs="+")
     w.add_argument("--latency", type=float, default=0.2)
     w.add_argument("--fee-per-share", type=float, default=0.0)
     w.add_argument("--workers", type=int)
+    w.add_argument("--view", choices=VIEW_FEEDS, help="as for backtest")
     w.add_argument("--out", default=os.path.join(ROOT, "sweep.csv"), help="every row, with config_id")
+    w.add_argument("--lookback", type=int,
+                   help="also walk forward: each day, use the config that did best over this many prior days")
 
     s = sub.add_parser("select", help="walk-forward symbol selection from a results CSV")
     s.add_argument("--results", default=os.path.join(ROOT, "results.csv"))
@@ -746,23 +1047,38 @@ def main(argv=None):
         print(f"Downloading {len(args.symbols)} symbols x {len(days)} days, "
               f"{args.window[0]}-{args.window[1]} New York time, into {args.root}")
         counts = download_universe(api, args.symbols, days, *args.window, root=args.root,
-                                   workers=args.workers)
+                                   workers=args.workers, feed=args.feed)
         got = sum(1 for n in counts.values() if n)
         print(f"Done: {got} new symbol-days, {sum(counts.values()):,} quotes.")
 
     elif args.command == "backtest":
         config = _load_config(args.config, args.overrides)
+        bankroll = args.bankroll or ConfigManager.from_dict(config).get_account().get("starting_bankroll") or 0
         started = time.perf_counter()
         rows = run_universe(config, root=args.root, days=args.days, symbols=args.symbols,
                             latency=args.latency, fee_per_share=args.fee_per_share,
-                            use_trades=not args.no_trades, workers=args.workers)
+                            use_trades=not args.no_trades, workers=args.workers, view=args.view, curve=True)
         write_results(rows, args.out)
+        summary = portfolio_summary(rows, bankroll)
+        saved = ""
+        if not args.no_db:
+            from market_maker.store import ResultStore
+
+            store = ResultStore(args.db)
+            run_id = store.create_run(config=config, days=sorted({r["day"] for r in rows}), symbols=args.symbols,
+                                      bankroll=bankroll, feed=args.view or "sip", latency=args.latency,
+                                      fee_per_share=args.fee_per_share, name="universe backtest (CLI)")
+            store.finish_run(run_id, rows, summary)
+            store.close()
+            saved = f"; saved as run {run_id} in {args.db}"
         errors = [r for r in rows if r.get("error")]
         for r in errors:
             print(f"  {r['day']} {r['symbol']}: {r['error']}", file=sys.stderr)
-        print(f"\n{len(rows)} replays in {time.perf_counter() - started:.0f}s; results in {args.out}\n")
+        print(f"\n{len(rows)} replays in {time.perf_counter() - started:.0f}s; results in {args.out}{saved}\n")
         print("Per symbol, all days (spread/vol columns are averages; markouts in cents/share):")
         print(format_table(by_symbol(rows), sort_key=args.sort))
+        print("\nAll symbols traded together, day by day:")
+        print(format_portfolio(summary))
 
     elif args.command == "sweep":
         base = _load_config(args.config, args.overrides)
@@ -771,15 +1087,25 @@ def main(argv=None):
         configs = [apply_params(base, c) for c in combos]
         started = time.perf_counter()
         print(f"{len(combos)} parameter combinations over every downloaded symbol-day...")
-        rows = run_configs(configs, root=args.root, symbols=args.symbols, latency=args.latency,
-                           fee_per_share=args.fee_per_share, workers=args.workers)
+        rows = run_configs(configs, root=args.root, days=args.days, symbols=args.symbols, latency=args.latency,
+                           fee_per_share=args.fee_per_share, workers=args.workers, view=args.view)
         write_results(rows, args.out)
         summary = summarize_sweep(rows, combos, args.train_days)
         days = sorted({r["day"] for r in rows})
         print(f"\nDone in {time.perf_counter() - started:.0f}s; rows in {args.out}")
         print(f"Train: {', '.join(days[:args.train_days])}   Test: {', '.join(days[args.train_days:])}")
-        print("Sorted by training P&L. 'Up' = symbols with positive P&L.\n")
+        print("Sorted by training P&L. 'Up' = symbols with positive P&L. 'Test t' = test P&L in standard\n"
+              "errors of symbol-day P&L from zero; below about 2 is indistinguishable from luck.\n")
         print(format_sweep(summary, list(grid)))
+        if args.lookback:
+            wf = rolling_walk_forward(rows, combos, args.lookback)
+            print(f"\nWalk forward, choosing each day on the previous {args.lookback}:")
+            for step in wf["steps"]:
+                params = ", ".join(f"{k}={v}" for k, v in step["params"].items())
+                print(f"  {step['day']}  {params:<50} {step['pnl']:>9.2f}")
+            t = f"t = {wf['t']:.2f}" if wf["t"] is not None else "t = -"
+            print(f"  Total {wf['pnl']:.2f} ({t}).  Best single config in hindsight: "
+                  f"{wf['hindsight']['params']} {wf['hindsight']['pnl']:.2f}")
 
     elif args.command == "select":
         rows = [r for r in read_results(args.results) if int(r.get("config_id") or 0) == args.config_id]

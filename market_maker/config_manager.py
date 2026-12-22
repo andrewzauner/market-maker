@@ -32,7 +32,15 @@ class ConfigManager:
             "provider": "alpaca",
             "key": "YOUR_API_KEY",
             "secret": "YOUR_API_SECRET",
-            "paper_trading": True
+            "paper_trading": True,
+            # Live quote feed: "iex" (free plan) or "sip" (paid, consolidated).
+            "data_feed": "iex"
+        },
+        "account": {
+            # Capital a backtest or replay starts with. Returns are measured
+            # against it; the dollar limits in risk_parameters are what cap
+            # orders. Live trading uses your Alpaca account's real equity.
+            "starting_bankroll": 25000
         },
         "risk_parameters": {
             # Dollar limits. Per-symbol must exceed one share's price or every
@@ -146,6 +154,9 @@ class ConfigManager:
     def get_market_making_params(self) -> Dict[str, Any]:
         return self.config["market_making"]
     
+    def get_account(self) -> Dict[str, Any]:
+        return self.config.get("account") or {}
+
     def get_symbol_overrides(self) -> Dict[str, Dict[str, Any]]:
         return self.config.get("symbol_overrides") or {}
 

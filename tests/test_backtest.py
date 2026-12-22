@@ -312,3 +312,39 @@ async def test_trade_prints_fill_orders_resting_at_the_touch(config):
     assert result.trade_count == 2
     assert result.markouts["fill"] == pytest.approx(0.05)  # half the spread, captured
     assert result.markouts["1s"] == pytest.approx(0.05)
+
+
+async def test_strategy_can_decide_from_a_view_feed_while_fills_use_the_market():
+    from market_maker.backtest import ViewQuoteEvent
+
+    config = ConfigManager.from_dict({
+        "market_making": {"spread_factor": 0.0, "min_spread_bps": 0, "order_size": 1,
+                          "order_refresh_seconds": 1000},
+        "risk_parameters": {"max_position_per_symbol": 1000, "max_inventory_skew": 1},
+    })
+    t0 = 1_800_000_000.0
+    events = [
+        QuoteEvent(t0, "X", 99.90, 99.92, 100, 100),          # the whole market (SIP)
+        ViewQuoteEvent(t0 + 0.1, "X", 100.00, 100.10, 1, 1),  # stale IEX book, bid above the real ask
+        QuoteEvent(t0 + 5, "X", 99.90, 99.92, 100, 100),
+    ]
+    result = await run_backtest(events, config, symbols=["X"])
+
+    # Quoting the IEX bid of 100.00 was marketable against the real 99.92 ask:
+    # it filled at once, at the market's price, as it would have live.
+    assert [(f.quantity, f.price) for f in result.fills] == [(1, 99.92)]
+    # Marked against the real book (mid 99.91), not the IEX one.
+    assert result.unrealized_pnl == pytest.approx(99.91 - 99.92)
+    assert result.quote_count == 2
+
+
+def test_load_events_merges_a_view_file(tmp_path):
+    from market_maker.backtest import ViewQuoteEvent, load_events
+
+    sip, iex = tmp_path / "X.csv", tmp_path / "X.iex.csv"
+    sip.write_text("timestamp,symbol,bid,ask,bid_size,ask_size\n1,X,1,1.01,1,1\n3,X,1,1.01,1,1\n")
+    iex.write_text("timestamp,symbol,bid,ask,bid_size,ask_size\n2,X,0.99,1.02,1,1\n")
+    events = load_events(str(sip), view_path=str(iex))
+    assert [(e.timestamp, type(e).__name__) for e in events] == [
+        (1.0, "QuoteEvent"), (2.0, "ViewQuoteEvent"), (3.0, "QuoteEvent")]
+    assert isinstance(events[1], ViewQuoteEvent)

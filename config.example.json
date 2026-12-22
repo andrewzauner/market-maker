@@ -4,7 +4,11 @@
         "provider": "alpaca",
         "key": "YOUR_API_KEY",
         "secret": "YOUR_API_SECRET",
-        "paper_trading": true
+        "paper_trading": true,
+        "data_feed": "iex"
+    },
+    "account": {
+        "starting_bankroll": 25000
     },
     "risk_parameters": {
         "max_position_size": 10000,
@@ -14,7 +18,7 @@
         "max_inventory_skew": 1
     },
     "market_making": {
-        "spread_factor": 0.2,
+        "spread_factor": 0,
         "order_size": 2,
         "order_refresh_seconds": 10,
         "min_spread_bps": 10,

@@ -3,32 +3,36 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Market maker replay</title>
+<title>Market maker</title>
 <style>
   :root {
     color-scheme: light;
     --surface-0: #f6f6f6;
     --surface-1: #ffffff;
+    --surface-2: #f1f1f1;
     --border: #e2e2e2;
     --grid: #ececec;
     --axis: #9c9c9c;
     --text-primary: #191919;
     --text-secondary: #666666;
-    --series-1: #257de0;     /* total P&L, our bid, buys */
-    --series-2: #f47230;     /* realized P&L, our ask, sells */
+    --series-1: #257de0;     /* total P&L, bankroll, our bid, buys, up days */
+    --series-2: #f47230;     /* realized P&L, our ask, sells, down days */
     --band: #e9e9e9;         /* market bid-ask */
     --band-edge: #b9b9b9;
     --good: #0aac23;
     --good-text: #006c10;
+    --warning-text: #8a5a00;
     --critical: #dc3c3d;
     --critical-text: #b42324;
     --focus: #257de0;
+    --changed: #257de0;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       color-scheme: dark;
       --surface-0: #111111;
       --surface-1: #191919;
+      --surface-2: #222222;
       --border: #2e2e2e;
       --grid: #262626;
       --axis: #6b6b6b;
@@ -40,9 +44,11 @@
       --band-edge: #555555;
       --good: #0aac23;
       --good-text: #3fcf55;
+      --warning-text: #e0b04a;
       --critical: #dc3c3d;
       --critical-text: #f07c7c;
       --focus: #338ced;
+      --changed: #338ced;
     }
   }
   * { box-sizing: border-box; }
@@ -53,41 +59,87 @@
   .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px; }
   header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  h2 { font-size: 14px; font-weight: 600; margin: 0; }
   .muted { color: var(--text-secondary); }
+  .small { font-size: 12px; }
   .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .stack > * + * { margin-top: 16px; }
   .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+  label.inline { flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--text-primary); }
   select, input, button {
     font: inherit; color: var(--text-primary); background: var(--surface-1);
     border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-height: 34px;
   }
-  input[type=number] { width: 96px; }
+  input[type=checkbox], input[type=radio] { min-height: 0; padding: 0; margin: 0; accent-color: var(--series-1); }
   select:focus-visible, input:focus-visible, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
   button { cursor: pointer; font-weight: 500; }
   button.primary { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+  button.link { border: none; background: none; padding: 2px 4px; min-height: 0; color: var(--series-1); font-weight: 500; }
   button:disabled { opacity: .45; cursor: default; }
   details { margin-top: 12px; }
   summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
   details .controls { margin-top: 10px; }
   .status { margin-top: 12px; font-size: 13px; color: var(--text-secondary); min-height: 18px; }
   .progress { height: 4px; background: var(--grid); border-radius: 2px; margin-top: 10px; overflow: hidden; }
-  .progress > div { height: 100%; width: 0; background: var(--series-1); }
+  .progress > div { height: 100%; width: 0; background: var(--series-1); transition: width .2s; }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 
-  .tiles { display: grid; grid-template-columns: 1.4fr repeat(5, 1fr); gap: 12px; margin: 16px 0; }
+  /* settings */
+  .param-groups { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }
+  .param-group h3 { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin: 0 0 8px; letter-spacing: 0; }
+  .field { margin-bottom: 12px; }
+  .field .name { font-size: 13px; color: var(--text-primary); display: flex; flex-direction: row; align-items: center; gap: 6px; }
+  .field .name .changed { width: 6px; height: 6px; border-radius: 50%; background: var(--changed); display: none; }
+  .field.is-changed .name .changed { display: inline-block; }
+  .field .box { display: flex; align-items: center; margin-top: 4px; }
+  .field .box input { width: 100%; min-width: 0; border-radius: 6px 0 0 6px; font-variant-numeric: tabular-nums; }
+  .field .box .unit { font-size: 12px; color: var(--text-secondary); border: 1px solid var(--border); border-left: none;
+    border-radius: 0 6px 6px 0; padding: 0 8px; min-height: 34px; display: flex; align-items: center; background: var(--surface-2); white-space: nowrap; }
+  .field .help { font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
+  .param-groups.compact .field .help { display: none; }
+  .param-groups.compact .field { margin-bottom: 8px; }
+  .field .derived { font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* tabs */
+  .tabbar { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 20px 0 16px; }
+  .tabbar button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 14px; color: var(--text-secondary); }
+  .tabbar button[aria-selected=true] { color: var(--text-primary); border-bottom-color: var(--text-primary); }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tabs button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
+  .tabs button[aria-selected=true] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+
+  /* day picker */
+  .day-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .day-tools button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
+  .days { display: flex; flex-direction: column; gap: 10px; max-height: 260px; overflow: auto; }
+  .week { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .week .wk { width: 64px; font-size: 12px; color: var(--text-secondary); }
+  .day { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; cursor: pointer; user-select: none;
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; min-width: 96px; font-size: 13px; }
+  .day small { font-size: 11px; color: var(--text-secondary); }
+  .day input { position: absolute; opacity: 0; pointer-events: none; }
+  .day:has(input:checked) { border-color: var(--series-1); box-shadow: inset 0 0 0 1px var(--series-1); }
+  .day:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .day.partial small { color: var(--warning-text); }
+
+  /* results */
+  .tiles { display: grid; grid-template-columns: 1.4fr repeat(5, 1fr); gap: 12px; }
   .tile .k { font-size: 12px; color: var(--text-secondary); }
   .tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
   .tile.hero .v { font-size: 30px; }
   .tile .sub { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-  .pos { color: var(--good-text); } .neg { color: var(--critical-text); }
+  .pos { color: var(--good-text); } .neg { color: var(--critical-text); } .warn { color: var(--warning-text); }
   .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 12px; background: var(--surface-2); border-radius: 4px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
 
-  .chart-card { margin-bottom: 16px; }
   .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
-  .chart-head h2 { font-size: 14px; font-weight: 600; margin: 0; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
   .legend span { display: inline-flex; align-items: center; gap: 6px; }
   .sw-line { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+  .sw-box { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
   .sw-band { width: 14px; height: 10px; border-radius: 2px; display: inline-block; background: var(--band); border: 1px solid var(--band-edge); }
   .chart { position: relative; height: 260px; }
   .chart canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -98,139 +150,303 @@
     font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .tip .row { display: flex; align-items: center; gap: 6px; }
-  .tabs { display: flex; gap: 4px; }
-  .tabs button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
-  .tabs button[aria-selected=true] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
 
   .grid2 { display: grid; grid-template-columns: 1fr 1.3fr; gap: 16px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-  th { text-align: right; font-weight: 500; color: var(--text-secondary); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  th { text-align: right; font-weight: 500; color: var(--text-secondary); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); }
   th:first-child, td:first-child { text-align: left; }
-  .scroll { max-height: 260px; overflow: auto; }
+  td.l, th.l { text-align: left; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: var(--surface-2); }
+  tr.current td { background: var(--surface-2); }
+  .scroll { max-height: 300px; overflow: auto; }
   pre { white-space: pre-wrap; font-size: 12px; margin: 0; }
+  code { font-size: 12px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 1000px) { .param-groups { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr); } .grid2 { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Market maker replay</h1>
-    <span class="muted">Real recorded quotes through the live strategy, risk checks and simulated broker</span>
+    <h1>Market maker</h1>
+    <span class="muted">Real recorded quotes through the live strategy, risk checks and a simulated exchange</span>
   </header>
 
-  <section class="card">
-    <div class="controls">
-      <label>Quote file
-        <select id="dataset" style="min-width: 320px"></select>
-      </label>
-      <label>Speed
-        <select id="speed">
-          <option value="1">1× (real time)</option>
-          <option value="5">5×</option>
-          <option value="20" selected>20×</option>
-          <option value="60">60×</option>
-          <option value="300">300×</option>
-          <option value="0">Max</option>
-        </select>
-      </label>
-      <button id="start" class="primary">Start</button>
-      <button id="pause" disabled>Pause</button>
-      <button id="stop" disabled>Stop</button>
-      <span id="clock" class="muted" style="margin-left:auto; font-variant-numeric: tabular-nums"></span>
-    </div>
-    <details>
-      <summary>Strategy parameters</summary>
-      <div class="controls" id="params"></div>
-    </details>
-    <details>
-      <summary>Download more quotes and trades from Alpaca</summary>
-      <div class="controls">
-        <label>Symbols <input id="dl-symbols" value="AAPL MSFT SPY" style="width: 180px"></label>
-        <label>Date <input id="dl-date" type="date"></label>
-        <label>Start (ET) <input id="dl-start" type="time" value="10:00"></label>
-        <label>End (ET) <input id="dl-end" type="time" value="10:30"></label>
-        <button id="download">Download</button>
-      </div>
-      <div class="muted" style="font-size:12px; margin-top:8px">Consolidated (SIP) quotes and trades, at least 15 minutes old, using the API keys in config.json. Include SPY: the strategy uses it as a market-direction signal. Liquid symbols produce about 20,000 quotes a minute, so start with 30–60 minutes.</div>
-    </details>
-    <div class="progress"><div id="progress"></div></div>
-    <div class="status" id="status" role="status" aria-live="polite">Connecting…</div>
-  </section>
-
-  <section class="tiles" aria-label="Results">
-    <div class="card tile hero"><div class="k">Total P&amp;L</div><div class="v" id="t-total">$0.00</div><div class="sub" id="t-total-sub">realized + open inventory at mid</div></div>
-    <div class="card tile"><div class="k">Realized</div><div class="v" id="t-realized">$0.00</div><div class="sub" id="t-fees"></div></div>
-    <div class="card tile"><div class="k">Unrealized</div><div class="v" id="t-unrealized">$0.00</div></div>
-    <div class="card tile"><div class="k">Max drawdown</div><div class="v" id="t-dd">$0.00</div></div>
-    <div class="card tile"><div class="k">Fills</div><div class="v" id="t-fills">0</div><div class="sub" id="t-shares"></div></div>
-    <div class="card tile"><div class="k">Status</div><div class="v" style="font-size:16px; margin-top:8px" id="t-status"><span class="badge muted">Idle</span></div><div class="sub" id="t-orders"></div></div>
-  </section>
-
-  <section class="card chart-card">
-    <div class="chart-head">
-      <h2>Profit and loss</h2>
-      <div class="legend">
-        <span><i class="sw-line" style="background: var(--series-1)"></i>Total</span>
-        <span><i class="sw-line" style="background: var(--series-2)"></i>Realized</span>
+  <!-- ===== settings, shared by every tab ===== -->
+  <section class="card" aria-labelledby="settings-title">
+    <div class="card-head">
+      <h2 id="settings-title">Settings</h2>
+      <div class="controls" style="gap:8px">
+        <label class="inline">Start from
+          <select id="preset"></select>
+        </label>
+        <button id="reset" class="link" type="button">Reset</button>
+        <span id="changed-note" class="muted small"></span>
+        <label class="inline small"><input type="checkbox" id="show-help" checked> Explanations</label>
       </div>
     </div>
-    <div class="chart" id="pnl-chart"><canvas></canvas><div class="tip"></div></div>
+    <div class="param-groups" id="params"></div>
   </section>
 
-  <section class="card chart-card">
-    <div class="chart-head">
-      <h2 id="price-title">Quotes and fills</h2>
-      <div class="tabs" id="symbol-tabs" role="tablist"></div>
-      <div class="legend">
-        <span><i class="sw-band"></i>Market bid–ask</span>
-        <span><i class="sw-line" style="background: var(--series-1)"></i>Our bid</span>
-        <span><i class="sw-line" style="background: var(--series-2)"></i>Our ask</span>
-        <span>▲ Buy fill</span>
-        <span>▼ Sell fill</span>
+  <nav class="tabbar" role="tablist">
+    <button role="tab" data-tab="backtest" aria-selected="true">Backtest many days</button>
+    <button role="tab" data-tab="replay" aria-selected="false">Watch a replay</button>
+    <button role="tab" data-tab="data" aria-selected="false">Data</button>
+  </nav>
+
+  <!-- ===== backtest ===== -->
+  <div id="tab-backtest" class="stack">
+    <section class="card">
+      <div class="card-head">
+        <h2>Days</h2>
+        <span class="muted small" id="day-count"></span>
       </div>
-    </div>
-    <div class="chart" id="price-chart" style="height: 300px"><canvas></canvas><div class="tip"></div></div>
-  </section>
+      <div class="day-tools">
+        <button type="button" data-pick="all">All</button>
+        <button type="button" data-pick="5">Last 5</button>
+        <button type="button" data-pick="10">Last 10</button>
+        <button type="button" data-pick="20">Last 20</button>
+        <button type="button" data-pick="none">None</button>
+      </div>
+      <div class="days" id="days"></div>
+      <div class="controls" style="margin-top:14px">
+        <label>Symbols
+          <select id="bt-symbol-mode">
+            <option value="all">Every symbol downloaded</option>
+            <option value="list">Only these…</option>
+          </select>
+        </label>
+        <label id="bt-symbols-box" hidden>Symbols (space separated)
+          <input id="bt-symbols" value="AAPL MSFT NVDA AMD TSLA" style="width: 260px">
+        </label>
+        <label>The strategy sees
+          <select id="bt-feed">
+            <option value="sip">SIP: the whole market (paid live feed)</option>
+            <option value="iex">IEX only (the free live feed)</option>
+          </select>
+        </label>
+        <label>Name (optional) <input id="bt-name" placeholder="e.g. wider spreads" style="width: 180px"></label>
+        <button id="bt-run" class="primary" type="button">Run backtest</button>
+        <button id="bt-cancel" type="button" hidden>Cancel</button>
+      </div>
+      <div class="progress"><div id="bt-progress"></div></div>
+      <div class="status" id="bt-status" role="status" aria-live="polite"></div>
+    </section>
 
-  <section class="grid2">
-    <div class="card">
-      <div class="chart-head"><h2>Positions</h2></div>
-      <table>
-        <thead><tr><th>Symbol</th><th>Position</th><th>Bid</th><th>Ask</th><th>Unrealized</th></tr></thead>
-        <tbody id="positions"></tbody>
-      </table>
-    </div>
-    <div class="card">
-      <div class="chart-head"><h2>Recent fills</h2><span class="muted" id="fills-note" style="font-size:12px"></span></div>
-      <div class="scroll">
+    <section id="results" class="stack" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2 id="res-title">Results</h2>
+          <span class="muted small" id="res-when"></span>
+        </div>
+        <div class="chips" id="res-settings"></div>
+        <div class="muted small" id="res-errors" style="margin-top:8px"></div>
+      </div>
+      <div class="tiles" aria-label="Run totals">
+        <div class="card tile hero"><div class="k">Total P&amp;L</div><div class="v" id="r-total">–</div><div class="sub" id="r-total-sub"></div></div>
+        <div class="card tile"><div class="k">Ending bankroll</div><div class="v" id="r-end">–</div><div class="sub" id="r-end-sub"></div></div>
+        <div class="card tile"><div class="k">Max drawdown</div><div class="v" id="r-dd">–</div><div class="sub" id="r-dd-sub"></div></div>
+        <div class="card tile"><div class="k">Peak capital in use</div><div class="v" id="r-peak">–</div><div class="sub" id="r-peak-sub"></div></div>
+        <div class="card tile"><div class="k">Days up</div><div class="v" id="r-up">–</div><div class="sub" id="r-up-sub"></div></div>
+        <div class="card tile"><div class="k">Per share</div><div class="v" id="r-cps">–</div><div class="sub" id="r-cps-sub"></div></div>
+      </div>
+      <div class="card">
+        <div class="chart-head">
+          <h2>Bankroll through the run</h2>
+          <div class="legend"><span><i class="sw-line" style="background: var(--series-1)"></i>Bankroll (realized + open positions at mid)</span></div>
+        </div>
+        <div class="muted small" style="margin-bottom:6px">Each day's trading window back to back; every symbol traded at once.</div>
+        <div class="chart" id="equity-chart"><canvas></canvas><div class="tip"></div></div>
+      </div>
+      <div class="card">
+        <div class="chart-head">
+          <h2>P&amp;L by day</h2>
+          <div class="legend">
+            <span><i class="sw-box" style="background: var(--series-1)"></i>Up day</span>
+            <span><i class="sw-box" style="background: var(--series-2)"></i>Down day</span>
+          </div>
+        </div>
+        <div class="chart" id="days-chart" style="height: 200px"><canvas></canvas><div class="tip"></div></div>
+        <div class="scroll" style="margin-top:12px">
+          <table>
+            <thead><tr><th>Day</th><th>P&amp;L</th><th>Return</th><th>Bankroll after</th><th>Shares</th><th>Symbols up</th><th>Peak in use</th><th>Intraday drawdown</th></tr></thead>
+            <tbody id="day-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="chart-head">
+          <h2>P&amp;L by symbol against quoted spread</h2>
+          <span class="muted small" id="universe-note"></span>
+        </div>
+        <div class="muted small" style="margin-bottom:8px">One dot per symbol, all days combined; dot area is shares traded.</div>
+        <div class="chart" id="universe-chart" style="height: 320px"><canvas></canvas><div class="tip"></div></div>
+        <div class="scroll" style="max-height: 420px; margin-top: 12px">
+          <table>
+            <thead id="universe-head"></thead>
+            <tbody id="universe-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Past runs</h2>
+        <span class="muted small">Saved in <code>data/market_maker.db</code>. Click a run to open it.</span>
+      </div>
+      <div class="scroll" style="max-height: 360px">
         <table>
-          <thead><tr><th>Time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead>
-          <tbody id="fills"></tbody>
+          <thead><tr><th>#</th><th class="l">When</th><th class="l">Name</th><th class="l">Days</th><th>Symbols</th><th class="l">Feed</th><th>Bankroll</th><th>P&amp;L</th><th>Return</th><th class="l">Status</th><th></th></tr></thead>
+          <tbody id="runs"></tbody>
         </table>
       </div>
-    </div>
-  </section>
+    </section>
+  </div>
 
-  <section class="card" id="summary-card" style="margin-top:16px; display:none">
-    <div class="chart-head"><h2>Run summary</h2></div>
-    <pre id="summary"></pre>
-  </section>
+  <!-- ===== live replay ===== -->
+  <div id="tab-replay" class="stack" hidden>
+    <section class="card">
+      <div class="controls">
+        <label>Replay
+          <select id="rp-source">
+            <option value="universe">A downloaded day</option>
+            <option value="file">A quote file in data/</option>
+          </select>
+        </label>
+        <label id="rp-day-box">Day <select id="rp-day" style="min-width: 150px"></select></label>
+        <label id="rp-symbols-box">Symbols (up to 12) <input id="rp-symbols" value="AAPL MSFT NVDA" style="width: 200px"></label>
+        <label id="rp-feed-box">The strategy sees
+          <select id="rp-feed"><option value="sip">SIP</option><option value="iex">IEX only</option></select>
+        </label>
+        <label id="rp-file-box" hidden>Quote file <select id="dataset" style="min-width: 320px"></select></label>
+        <label>Speed
+          <select id="speed">
+            <option value="1">1× (real time)</option>
+            <option value="5">5×</option>
+            <option value="20" selected>20×</option>
+            <option value="60">60×</option>
+            <option value="300">300×</option>
+            <option value="0">Max</option>
+          </select>
+        </label>
+        <button id="start" class="primary" type="button">Start</button>
+        <button id="pause" type="button" disabled>Pause</button>
+        <button id="stop" type="button" disabled>Stop</button>
+        <span id="clock" class="muted" style="margin-left:auto; font-variant-numeric: tabular-nums"></span>
+      </div>
+      <div class="progress"><div id="progress"></div></div>
+      <div class="status" id="status" role="status" aria-live="polite">Connecting…</div>
+    </section>
 
-  <section class="card" id="universe-card" style="margin-top:16px; display:none">
-    <div class="chart-head">
-      <h2>Universe backtest: P&amp;L by symbol against quoted spread</h2>
-      <span class="muted" id="universe-note" style="font-size:12px"></span>
-    </div>
-    <div class="muted" style="font-size:12px; margin-bottom:8px">One dot per symbol, all days combined; dot area is shares traded. Run <code>python -m market_maker.universe backtest</code> to refresh.</div>
-    <div class="chart" id="universe-chart" style="height: 340px"><canvas></canvas><div class="tip"></div></div>
-    <div class="scroll" style="max-height: 420px; margin-top: 12px">
-      <table>
-        <thead id="universe-head"></thead>
-        <tbody id="universe-rows"></tbody>
-      </table>
-    </div>
-  </section>
+    <section class="tiles" aria-label="Replay results">
+      <div class="card tile hero"><div class="k">Total P&amp;L</div><div class="v" id="t-total">$0.00</div><div class="sub" id="t-total-sub">realized + open inventory at mid</div></div>
+      <div class="card tile"><div class="k">Bankroll</div><div class="v" id="t-bankroll">–</div><div class="sub" id="t-bankroll-sub"></div></div>
+      <div class="card tile"><div class="k">Realized</div><div class="v" id="t-realized">$0.00</div><div class="sub" id="t-fees"></div></div>
+      <div class="card tile"><div class="k">Max drawdown</div><div class="v" id="t-dd">$0.00</div><div class="sub" id="t-exposure"></div></div>
+      <div class="card tile"><div class="k">Fills</div><div class="v" id="t-fills">0</div><div class="sub" id="t-shares"></div></div>
+      <div class="card tile"><div class="k">Status</div><div class="v" style="font-size:16px; margin-top:8px" id="t-status"><span class="badge muted">Idle</span></div><div class="sub" id="t-orders"></div></div>
+    </section>
+
+    <section class="card">
+      <div class="chart-head">
+        <h2>Profit and loss</h2>
+        <div class="legend">
+          <span><i class="sw-line" style="background: var(--series-1)"></i>Total</span>
+          <span><i class="sw-line" style="background: var(--series-2)"></i>Realized</span>
+        </div>
+      </div>
+      <div class="chart" id="pnl-chart"><canvas></canvas><div class="tip"></div></div>
+    </section>
+
+    <section class="card">
+      <div class="chart-head">
+        <h2 id="price-title">Quotes and fills</h2>
+        <div class="tabs" id="symbol-tabs" role="tablist"></div>
+        <div class="legend">
+          <span><i class="sw-band"></i>Market bid–ask</span>
+          <span><i class="sw-line" style="background: var(--series-1)"></i>Our bid</span>
+          <span><i class="sw-line" style="background: var(--series-2)"></i>Our ask</span>
+          <span>▲ Buy fill</span>
+          <span>▼ Sell fill</span>
+        </div>
+      </div>
+      <div class="chart" id="price-chart" style="height: 300px"><canvas></canvas><div class="tip"></div></div>
+    </section>
+
+    <section class="grid2">
+      <div class="card">
+        <div class="chart-head"><h2>Positions</h2></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Symbol</th><th>Position</th><th>Bid</th><th>Ask</th><th>Unrealized</th></tr></thead>
+            <tbody id="positions"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="chart-head"><h2>Recent fills</h2><span class="muted small" id="fills-note"></span></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead>
+            <tbody id="fills"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="summary-card" hidden>
+      <div class="chart-head"><h2>Run summary</h2></div>
+      <pre id="summary"></pre>
+    </section>
+  </div>
+
+  <!-- ===== data ===== -->
+  <div id="tab-data" class="stack" hidden>
+    <section class="card">
+      <div class="card-head">
+        <h2>Download more days</h2>
+      </div>
+      <div class="controls">
+        <label>First day <input id="dd-first" type="date"></label>
+        <label>Last day <input id="dd-last" type="date"></label>
+        <label>Start (ET) <input id="dd-start" type="time" value="10:00"></label>
+        <label>End (ET) <input id="dd-end" type="time" value="10:30"></label>
+        <label>Symbols (blank = the default universe)
+          <input id="dd-symbols" placeholder="" style="width: 280px">
+        </label>
+        <button id="dd-go" class="primary" type="button">Download</button>
+      </div>
+      <div class="muted small" style="margin-top:8px">Consolidated (SIP) quotes and trades for each weekday in the range, into <code>data/universe/&lt;day&gt;/</code>, using the API keys in config.json. Days already on disk are skipped. Alpaca allows about 200 requests a minute, so a day of the 74-symbol universe takes roughly 5–10 minutes.</div>
+      <div class="status" id="dd-status" role="status" aria-live="polite"></div>
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <h2>Downloaded days</h2>
+        <span class="muted small" id="data-note"></span>
+      </div>
+      <div class="scroll" style="max-height: 420px">
+        <table>
+          <thead><tr><th>Day</th><th>Symbols</th><th>With IEX quotes</th></tr></thead>
+          <tbody id="data-days"></tbody>
+        </table>
+      </div>
+      <details>
+        <summary>Download a single quote file for replay instead</summary>
+        <div class="controls">
+          <label>Symbols <input id="dl-symbols" value="AAPL MSFT SPY" style="width: 180px"></label>
+          <label>Date <input id="dl-date" type="date"></label>
+          <label>Start (ET) <input id="dl-start" type="time" value="10:00"></label>
+          <label>End (ET) <input id="dl-end" type="time" value="10:30"></label>
+          <button id="download" type="button">Download</button>
+        </div>
+        <div class="muted small" style="margin-top:8px">Saved to <code>data/</code>; pick it under Watch a replay → A quote file. Include SPY: the strategy uses it as a market-direction signal.</div>
+      </details>
+    </section>
+  </div>
 </div>
 
 <script>
@@ -239,132 +455,335 @@ const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const etDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "short", day: "numeric" });
+const etStamp = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const dayFmt = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" });
+const dayShort = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
 const fmtTime = (t) => etTime.format(new Date(t * 1000));
-const money = (v) => (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtDay = (d) => dayFmt.format(new Date(d + "T12:00:00Z"));
+const fmtDayShort = (d) => dayShort.format(new Date(d + "T12:00:00Z"));
+const money = (v) => v == null ? "–" : (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money0 = (v) => v == null ? "–" : (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { maximumFractionDigits: 0 });
+const pct = (v, d = 2) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(d) + "%";
 const price = (v) => v == null ? "–" : v.toFixed(2);
 const signClass = (v) => v > 0.005 ? "pos" : v < -0.005 ? "neg" : "";
-
-const PARAM_LABELS = {
-  spread_factor: ["Spread factor", 0.05], order_size: ["Order size (shares)", 1],
-  order_refresh_seconds: ["Requote every (s)", 1], min_spread_bps: ["Min half-spread (bps)", 0.5],
-  inventory_skew_bps: ["Inventory skew (bps per lot)", 0.5], requote_threshold_bps: ["Requote on move (bps, 0 = off)", 0.5],
-  microprice_weight: ["Microprice weight (0–1)", 0.25], order_notional: ["Order size ($, 0 = use shares)", 100],
-  vol_spread_factor: ["Volatility spread (× 10s move, 0 = off)", 0.25],
-  max_inventory_skew: ["Max inventory skew", 0.05], max_position_per_symbol: ["Max $ per symbol", 100],
-  latency: ["Order latency (s)", 0.01], fee_per_share: ["Fee per share ($)", 0.001],
-};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const MAX_POINTS = 3000;
 
 // ---- state ---------------------------------------------------------------
-let ws, state = "idle", run = null, selected = null, universe = null;
+let ws, state = "idle", run = null, selected = null;
+let schema = [], presets = {}, baseline = {}, days = [], loadedRun = null, currentRunId = null;
 let universeSort = { key: "pnl", desc: true };
-
-function newRun(init) {
-  return {
-    start: init.start, end: init.end, total: init.quote_total, symbols: init.symbols,
-    pnl: [],                       // [t, total, realized]
-    prices: Object.fromEntries(init.symbols.map((s) => [s, []])), // [t, bid, ask, ourBid, ourAsk]
-    fills: [],                     // {t, symbol, qty, price}
-    last: null,
-  };
-}
-
-// Keep arrays bounded: when full, drop every other point (oldest data gets coarser).
-function pushBounded(arr, item) {
-  arr.push(item);
-  if (arr.length > MAX_POINTS) {
-    const kept = arr.filter((_, i) => i % 2 === 0 || i === arr.length - 1);
-    arr.length = 0; arr.push(...kept);
-  }
-}
+let batchRunning = false;
 
 // ---- websocket -------------------------------------------------------------
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.onopen = () => setStatus("Connected. Pick a quote file and press Start.");
+  ws.onopen = () => setStatus("Connected.");
   ws.onclose = () => { setStatus("Disconnected from the dashboard server. Is it still running?"); setState("idle"); setTimeout(connect, 2000); };
   ws.onmessage = (e) => handle(JSON.parse(e.data));
 }
 const send = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
 
 function handle(msg) {
-  if (msg.type === "hello") {
-    const sel = $("dataset"), prev = msg.select || sel.value;
-    sel.innerHTML = msg.datasets.length ? "" : "<option value=''>No quote files in data/ yet: download some below</option>";
-    for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB${d.trades ? ", with trades" : ", quotes only"})`, d.name));
-    if (prev && msg.datasets.some((d) => d.name === prev)) sel.value = prev;
-    buildParams(msg.params);
-  } else if (msg.type === "universe") {
-    universe = msg.symbols && msg.symbols.length ? msg : null;
-    $("universe-card").style.display = universe ? "" : "none";
-    if (universe) renderUniverse();
-  } else if (msg.type === "status") {
-    setStatus(msg.message);
-  } else if (msg.type === "error") {
-    setStatus("Error: " + msg.message);
-    if (state === "loading") setState("idle");
-  } else if (msg.type === "init") {
-    run = newRun(msg);
-    selected = run.symbols[0];
-    buildTabs();
-    $("fills").innerHTML = "";
-    $("summary-card").style.display = "none";
-    setState("running");
-    const tradeNote = msg.trade_total ? ` and ${msg.trade_total.toLocaleString()} trades` : " (no trades file: fills only when quotes cross our orders)";
-    setStatus(`Replaying ${run.total.toLocaleString()} quotes${tradeNote} from ${etDate.format(new Date(run.start * 1000))}, ${fmtTime(run.start)}–${fmtTime(run.end)} ET`);
-  } else if (msg.type === "tick" && run) {
-    tick(msg);
-  } else if (msg.type === "done") {
-    $("summary").textContent = msg.summary;
-    $("summary-card").style.display = "";
-    setState("done");
-    setStatus(msg.stopped ? "Stopped. Open orders were cancelled; the summary covers the replay up to here." : "Replay finished.");
+  switch (msg.type) {
+    case "hello": onHello(msg); break;
+    case "runs": renderRuns(msg.runs); break;
+    case "run": showRun(msg); break;
+    case "batch_started": batchStarted(msg); break;
+    case "batch_progress": batchProgress(msg); break;
+    case "batch_done": batchDone(msg); break;
+    case "download_progress": $("dd-status").textContent = msg.message; break;
+    case "status": setStatus(msg.message); break;
+    case "error":
+      if (activeTab === "backtest" || batchRunning) $("bt-status").textContent = "Error: " + msg.message;
+      else if (activeTab === "data") $("dd-status").textContent = "Error: " + msg.message;
+      setStatus("Error: " + msg.message);
+      if (state === "loading") setState("idle");
+      break;
+    case "init": replayInit(msg); break;
+    case "tick": if (run) tick(msg); break;
+    case "done":
+      $("summary").textContent = msg.summary;
+      $("summary-card").hidden = false;
+      setState("done");
+      setStatus(msg.stopped ? "Stopped. Open orders were cancelled; the summary covers the replay up to here." : "Replay finished.");
+      break;
   }
 }
 
-function tick(m) {
-  run.last = m;
-  pushBounded(run.pnl, [m.t, m.total, m.realized]);
-  for (const s of run.symbols) {
-    const b = m.books[s];
-    if (b.bid != null) pushBounded(run.prices[s], [m.t, b.bid, b.ask, b.our_bid, b.our_ask]);
-  }
-  for (const f of m.fills) { run.fills.push(f); if (run.fills.length > 5000) run.fills.shift(); }
-  renderStats(m);
-  renderFills(m.fills);
+function onHello(msg) {
+  const sel = $("dataset"), prev = msg.select || sel.value;
+  sel.innerHTML = msg.datasets.length ? "" : "<option value=''>No quote files in data/ yet</option>";
+  for (const d of msg.datasets) sel.add(new Option(`${d.name}  (${d.mb} MB${d.trades ? ", with trades" : ", quotes only"})`, d.name));
+  if (prev && msg.datasets.some((d) => d.name === prev)) sel.value = prev;
+  if (msg.select) { $("rp-source").value = "file"; sourceChanged(); }
+  schema = msg.param_schema; presets = msg.presets;
+  if (!$("params").dataset.built) buildParams(msg.params);
+  days = msg.days || [];
+  renderDays(); renderDataDays();
+  if (msg.downloading) $("dd-status").textContent = "A download is running…";
+}
+
+// ---- tabs --------------------------------------------------------------------
+let activeTab = "backtest";
+for (const b of document.querySelectorAll(".tabbar button")) b.onclick = () => showTab(b.dataset.tab);
+function showTab(name) {
+  activeTab = name;
+  for (const b of document.querySelectorAll(".tabbar button")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  for (const t of ["backtest", "replay", "data"]) $("tab-" + t).hidden = t !== name;
   scheduleDraw();
 }
 
-// ---- controls --------------------------------------------------------------
-function buildParams(params) {
+// ---- settings ------------------------------------------------------------------
+function buildParams(values) {
   const box = $("params");
-  if (box.dataset.built) return;
   box.dataset.built = "1";
-  const all = { ...params, latency: 0, fee_per_share: 0 };
-  for (const [key, value] of Object.entries(all)) {
-    const [label, step] = PARAM_LABELS[key] || [key, "any"];
-    const l = document.createElement("label");
-    l.textContent = label;
-    const input = document.createElement("input");
-    input.type = "number"; input.step = step; input.min = 0; input.value = value; input.dataset.key = key;
-    l.appendChild(input); box.appendChild(l);
+  box.innerHTML = "";
+  const groups = [...new Set(schema.map((p) => p.group))];
+  for (const g of groups) {
+    const col = document.createElement("div");
+    col.className = "param-group";
+    col.innerHTML = `<h3>${esc(g)}</h3>`;
+    for (const p of schema.filter((p) => p.group === g)) {
+      const f = document.createElement("div");
+      f.className = "field"; f.dataset.key = p.key;
+      f.innerHTML = `<label class="name" for="p-${p.key}" title="${esc(p.help)}"><i class="changed" title="Changed"></i>${esc(p.label)}</label>
+        <div class="box"><input id="p-${p.key}" type="number" min="0" step="${p.step}" inputmode="decimal"><span class="unit">${esc(p.unit)}</span></div>
+        <div class="derived" id="d-${p.key}"></div>
+        <div class="help">${esc(p.help)}</div>`;
+      col.appendChild(f);
+      f.querySelector("input").addEventListener("input", paramsChanged);
+    }
+    box.appendChild(col);
   }
+  const ps = $("preset");
+  ps.innerHTML = "";
+  for (const name of Object.keys(presets)) ps.add(new Option(name, name));
+  ps.onchange = () => applyPreset(ps.value);
+  $("reset").onclick = () => applyPreset(ps.value);
+  applyPreset(ps.value || Object.keys(presets)[0]);
+}
+function applyPreset(name) {
+  baseline = { ...presets[name] };
+  for (const p of schema) $("p-" + p.key).value = baseline[p.key] ?? "";
+  paramsChanged();
 }
 function readParams() {
-  const params = {}; let latency = 0, fee = 0;
-  for (const input of $("params").querySelectorAll("input")) {
-    const v = input.value === "" ? null : Number(input.value);
-    if (input.dataset.key === "latency") latency = v || 0;
-    else if (input.dataset.key === "fee_per_share") fee = v || 0;
-    else params[input.dataset.key] = v;
+  const out = {};
+  for (const p of schema) { const v = $("p-" + p.key).value; out[p.key] = v === "" ? null : Number(v); }
+  return out;
+}
+function paramsChanged() {
+  const v = readParams();
+  let n = 0;
+  for (const p of schema) {
+    const changed = Number(v[p.key]) !== Number(baseline[p.key]);
+    n += changed;
+    document.querySelector(`.field[data-key="${p.key}"]`).classList.toggle("is-changed", changed);
   }
-  return { params, latency, fee_per_share: fee };
+  $("changed-note").textContent = n ? `${n} changed from “${$("preset").value}”` : "";
+  const bank = v.starting_bankroll;
+  const ratio = (x) => bank ? `= ${(x / bank).toFixed(2)}× the bankroll` : "";
+  $("d-max_position_size").textContent = ratio(v.max_position_size);
+  $("d-max_position_per_symbol").textContent = ratio(v.max_position_per_symbol);
+  $("d-max_daily_loss").textContent = bank && v.max_daily_loss ? `= ${(v.max_daily_loss / bank * 100).toFixed(1)}% of the bankroll` : "";
+  $("d-max_position_size").className = "derived " + (bank && v.max_position_size > bank * 4 ? "warn" : "muted");
 }
 
+// ---- backtest: day picker ------------------------------------------------------------
+function weekOf(d) { const t = new Date(d + "T12:00:00Z"); t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() + 6) % 7)); return t.toISOString().slice(0, 10); }
+function renderDays() {
+  const box = $("days"), checked = new Set(selectedDays());
+  const first = !box.dataset.built; box.dataset.built = "1";
+  box.innerHTML = "";
+  if (!days.length) { box.innerHTML = `<div class="muted small">No days downloaded yet. Use the Data tab.</div>`; updateDayCount(); return; }
+  const maxSyms = Math.max(...days.map((d) => d.symbols));
+  const weeks = {};
+  for (const d of days) (weeks[weekOf(d.day)] ||= []).push(d);
+  for (const [wk, list] of Object.entries(weeks).sort().reverse()) {
+    const row = document.createElement("div"); row.className = "week";
+    row.innerHTML = `<span class="wk">${fmtDayShort(wk)}</span>`;
+    for (const d of list) {
+      const partial = d.symbols < maxSyms * 0.9;
+      const l = document.createElement("label");
+      l.className = "day" + (partial ? " partial" : "");
+      l.title = `${d.symbols} symbols${d.iex ? `, ${d.iex} with IEX quotes` : ""}${partial ? " (still downloading, or some symbols had no data)" : ""}`;
+      l.innerHTML = `<input type="checkbox" value="${d.day}" ${first ? (partial ? "" : "checked") : checked.has(d.day) ? "checked" : ""}>
+        <span>${fmtDay(d.day)}</span><small>${d.symbols} symbols${d.iex ? " · IEX" : ""}</small>`;
+      l.querySelector("input").onchange = updateDayCount;
+      row.appendChild(l);
+    }
+    box.appendChild(row);
+  }
+  updateDayCount();
+}
+const selectedDays = () => [...document.querySelectorAll("#days input:checked")].map((i) => i.value).sort();
+function updateDayCount() {
+  const sel = selectedDays(), info = days.filter((d) => sel.includes(d.day));
+  const iexReady = info.length && info.every((d) => d.iex >= d.symbols * 0.9);
+  $("day-count").textContent = sel.length ? `${sel.length} of ${days.length} days selected, ${info.reduce((a, d) => a + d.symbols, 0).toLocaleString()} symbol-days` : `${days.length} days downloaded`;
+  const iexOpt = $("bt-feed").querySelector('option[value="iex"]');
+  iexOpt.disabled = !iexReady;
+  iexOpt.textContent = "IEX only (the free live feed)" + (iexReady ? "" : " – download IEX quotes for these days first");
+  if (!iexReady && $("bt-feed").value === "iex") $("bt-feed").value = "sip";
+}
+for (const b of document.querySelectorAll("[data-pick]")) b.onclick = () => {
+  const how = b.dataset.pick, boxes = [...document.querySelectorAll("#days input")].sort((a, c) => a.value.localeCompare(c.value));
+  const n = how === "all" ? boxes.length : how === "none" ? 0 : Number(how);
+  boxes.forEach((i, k) => { i.checked = k >= boxes.length - n; });
+  updateDayCount();
+};
+$("bt-symbol-mode").onchange = () => { $("bt-symbols-box").hidden = $("bt-symbol-mode").value !== "list"; };
+
+// ---- backtest: run -----------------------------------------------------------------
+$("bt-run").onclick = () => {
+  const d = selectedDays();
+  if (!d.length) { $("bt-status").textContent = "Pick at least one day."; return; }
+  const symbols = $("bt-symbol-mode").value === "list" ? $("bt-symbols").value.replace(/,/g, " ").split(/\s+/).filter(Boolean) : null;
+  $("bt-status").textContent = "Starting…";
+  send({ type: "batch", days: d, symbols, feed: $("bt-feed").value, name: $("bt-name").value.trim(), params: readParams() });
+};
+$("bt-cancel").onclick = () => send({ type: "batch_cancel" });
+function batchStarted(msg) {
+  batchRunning = true; currentRunId = msg.run_id;
+  $("bt-run").disabled = true; $("bt-cancel").hidden = false;
+  $("bt-progress").style.width = "0%";
+  $("bt-status").textContent = `Run #${msg.run_id}: loading ${msg.days.length} days…`;
+}
+function batchProgress(m) {
+  if (!batchRunning) batchStarted({ run_id: m.run_id, days: [] });
+  $("bt-progress").style.width = `${(100 * m.done / m.total).toFixed(1)}%`;
+  const left = m.done ? m.elapsed / m.done * (m.total - m.done) : null;
+  $("bt-status").textContent = `Run #${m.run_id}: ${m.done.toLocaleString()} of ${m.total.toLocaleString()} replays done, ${dur(m.elapsed)} so far` + (left != null && m.done < m.total ? `, about ${dur(left)} left` : "");
+}
+function batchDone(msg) {
+  batchRunning = false;
+  $("bt-run").disabled = false; $("bt-cancel").hidden = true;
+  $("bt-progress").style.width = "100%";
+  if (!$("bt-status").textContent.startsWith("Error")) $("bt-status").textContent = `Run #${msg.run_id} finished and saved.`;
+}
+const dur = (s) => s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+
+// ---- past runs ---------------------------------------------------------------------
+const KEY_SETTINGS = [["order_notional", (v) => v ? `$${Number(v).toLocaleString()} orders` : "orders in shares"], ["min_spread_bps", (v) => `min ${v} bps`],
+  ["vol_spread_factor", (v) => `vol ×${v}`], ["spread_factor", (v) => `inside ${v}`], ["max_position_per_symbol", (v) => `≤ $${Number(v).toLocaleString()}/symbol`]];
+function renderRuns(runs) {
+  $("runs").innerHTML = runs.length ? runs.map((r) => {
+    const s = r.summary || {}, done = r.status === "done" || r.status === "cancelled";
+    const daysText = r.days.length ? (r.days.length === 1 ? fmtDayShort(r.days[0]) : `${fmtDayShort(r.days[0])} – ${fmtDayShort(r.days[r.days.length - 1])} (${r.days.length})`) : "–";
+    return `<tr class="clickable ${r.id === loadedRun ? "current" : ""}" data-id="${r.id}" data-done="${done}">
+      <td>${r.id}</td><td class="l">${etStamp.format(new Date(r.created * 1000))}</td>
+      <td class="l">${esc(r.name || "")}</td><td class="l">${daysText}</td>
+      <td>${r.symbols ? r.symbols.length : (s.symbols ?? "all")}</td><td class="l">${r.feed.toUpperCase()}</td>
+      <td>${money0(r.bankroll)}</td>
+      <td class="${signClass(s.total_pnl)}">${done ? money(s.total_pnl) : "–"}</td>
+      <td class="${signClass(s.return_pct)}">${done ? pct(s.return_pct, 3) : "–"}</td>
+      <td class="l">${r.status === "running" ? "Running…" : r.status === "failed" ? `<span class="neg" title="${esc(s.message || "")}">Failed</span>` : r.status === "cancelled" ? "Cancelled (partial)" : "Done"}</td>
+      <td><button class="link" data-del="${r.id}" type="button" aria-label="Delete run ${r.id}">Delete</button></td></tr>`;
+  }).join("") : `<tr><td colspan="11" class="l muted">No runs yet.</td></tr>`;
+  for (const tr of $("runs").querySelectorAll("tr[data-id]")) tr.onclick = (e) => {
+    if (e.target.dataset.del) {
+      if (confirm(`Delete run #${e.target.dataset.del}? This can't be undone.`)) send({ type: "delete_run", id: Number(e.target.dataset.del) });
+      return;
+    }
+    if (tr.dataset.done === "true") send({ type: "load_run", id: Number(tr.dataset.id) });
+  };
+}
+
+// ---- results -----------------------------------------------------------------------
+let result = null;
+function showRun(msg) {
+  result = msg; loadedRun = msg.run.id;
+  const r = msg.run, s = msg.summary;
+  $("results").hidden = false;
+  for (const tr of $("runs").querySelectorAll("tr[data-id]")) tr.classList.toggle("current", Number(tr.dataset.id) === r.id);
+  $("res-title").textContent = `Run #${r.id}${r.name ? `: ${r.name}` : ""}` + (r.status === "cancelled" ? " (cancelled, partial)" : "");
+  $("res-when").textContent = `${s.day_count} days, ${s.symbols} symbols, strategy saw ${r.feed.toUpperCase()}` + (s.seconds ? `, ran in ${dur(s.seconds)}` : "") + ` · ${etStamp.format(new Date(r.created * 1000))}`;
+  const p = r.params;
+  const chips = [`Bankroll ${money0(r.bankroll)}`, ...KEY_SETTINGS.filter(([k]) => p[k] != null).map(([k, f]) => f(p[k])),
+    `max total $${Number(p.max_position_size).toLocaleString()}`, `latency ${r.latency}s`, ...(r.fee_per_share ? [`fee $${r.fee_per_share}/sh`] : [])];
+  $("res-settings").innerHTML = chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("") +
+    ` <button class="link" type="button" id="use-settings">Use these settings</button>`;
+  $("use-settings").onclick = () => { for (const sc of schema) if (sc.key in p) $("p-" + sc.key).value = p[sc.key]; $("p-starting_bankroll").value = r.bankroll; $("p-latency").value = r.latency; $("p-fee_per_share").value = r.fee_per_share; paramsChanged(); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  $("res-errors").textContent = s.errors ? `${s.errors} of ${s.replays} replays failed: ${msg.errors.slice(0, 3).join("; ")}${msg.errors.length > 3 ? "…" : ""}` : "";
+
+  setTile("r-total", money(s.total_pnl), s.total_pnl);
+  $("r-total-sub").textContent = `${pct(s.return_pct, 3)} on a ${money0(s.bankroll)} bankroll`;
+  setTile("r-end", money(s.ending_bankroll));
+  $("r-end-sub").textContent = `from ${money0(s.bankroll)}`;
+  setTile("r-dd", money(s.max_drawdown));
+  $("r-dd-sub").textContent = `${s.max_drawdown_pct.toFixed(3)}% from the high`;
+  setTile("r-peak", money0(s.peak_exposure));
+  const peakPct = s.peak_exposure_pct;
+  $("r-peak-sub").innerHTML = peakPct == null ? "" : `<span class="${peakPct > 400 ? "neg" : peakPct > 100 ? "warn" : ""}">${peakPct.toFixed(0)}% of the bankroll${peakPct > 400 ? ", above 4× intraday margin" : peakPct > 100 ? ", needs margin" : ""}</span>`;
+  setTile("r-up", `${s.up_days} of ${s.day_count}`);
+  $("r-up-sub").textContent = `avg ${money(s.avg_day_pnl)}/day` + (s.t_days != null ? `, t = ${s.t_days.toFixed(2)}` : "");
+  $("r-up-sub").title = "t: the average day in standard errors from zero. Below about 2, it can't be told apart from luck.";
+  setTile("r-cps", s.cents_per_share == null ? "–" : `${s.cents_per_share.toFixed(2)}¢`, s.cents_per_share);
+  $("r-cps-sub").textContent = `${Math.round(s.shares).toLocaleString()} shares, ${Math.round(s.fills).toLocaleString()} fills`;
+
+  let bank = s.bankroll;
+  $("day-rows").innerHTML = s.days.map((d) => {
+    const ret = bank ? d.pnl / bank * 100 : null; bank += d.pnl;
+    return `<tr><td>${fmtDay(d.day)}</td><td class="${signClass(d.pnl)}">${money(d.pnl)}</td><td class="${signClass(ret)}">${pct(ret, 3)}</td>
+      <td>${money(d.ending_bankroll ?? bank)}</td><td>${Math.round(d.shares).toLocaleString()}</td><td>${d.up_symbols ?? "–"} of ${d.symbols}</td>
+      <td>${money0(d.peak_exposure)}</td><td>${d.max_drawdown == null ? "–" : money(d.max_drawdown)}</td></tr>`;
+  }).join("");
+  renderUniverse();
+  scheduleDraw();
+}
+function setTile(id, text, sign) { const el = $(id); el.textContent = text; el.className = "v " + (sign == null ? "" : signClass(sign)); }
+
+// ---- live replay -----------------------------------------------------------------------
+function sourceChanged() {
+  const uni = $("rp-source").value === "universe";
+  for (const id of ["rp-day-box", "rp-symbols-box", "rp-feed-box"]) $(id).hidden = !uni;
+  $("rp-file-box").hidden = uni;
+}
+$("rp-source").onchange = sourceChanged;
+function renderReplayDays() {
+  const sel = $("rp-day"), prev = sel.value;
+  sel.innerHTML = days.length ? "" : "<option value=''>No days downloaded</option>";
+  for (const d of [...days].reverse()) sel.add(new Option(`${fmtDay(d.day)} (${d.symbols} symbols${d.iex ? ", IEX" : ""})`, d.day));
+  if (prev && days.some((d) => d.day === prev)) sel.value = prev;
+}
+function newRun(init) {
+  return { start: init.start, end: init.end, total: init.quote_total, symbols: init.symbols, bankroll: init.bankroll,
+    pnl: [], prices: Object.fromEntries(init.symbols.map((s) => [s, []])), fills: [], last: null };
+}
+function pushBounded(arr, item) {
+  arr.push(item);
+  if (arr.length > MAX_POINTS) { const kept = arr.filter((_, i) => i % 2 === 0 || i === arr.length - 1); arr.length = 0; arr.push(...kept); }
+}
+function replayInit(msg) {
+  run = newRun(msg);
+  selected = run.symbols[0];
+  buildTabs();
+  $("fills").innerHTML = "";
+  $("summary-card").hidden = true;
+  setState("running");
+  const tradeNote = msg.trade_total ? ` and ${msg.trade_total.toLocaleString()} trades` : " (no trades file: fills only when quotes cross our orders)";
+  setStatus(`Replaying ${run.total.toLocaleString()} quotes${tradeNote} from ${etDate.format(new Date(run.start * 1000))}, ${fmtTime(run.start)}–${fmtTime(run.end)} ET`);
+}
+function tick(m) {
+  run.last = m;
+  pushBounded(run.pnl, [m.t, m.total, m.realized]);
+  for (const s of run.symbols) { const b = m.books[s]; if (b.bid != null) pushBounded(run.prices[s], [m.t, b.bid, b.ask, b.our_bid, b.our_ask]); }
+  for (const f of m.fills) { run.fills.push(f); if (run.fills.length > 5000) run.fills.shift(); }
+  renderStats(m); renderFills(m.fills); scheduleDraw();
+}
 $("start").onclick = () => {
-  if (!$("dataset").value) { setStatus("Download a quote file first (below)."); return; }
-  setState("loading");
-  send({ type: "start", dataset: $("dataset").value, speed: Number($("speed").value), ...readParams() });
+  const params = readParams();
+  if ($("rp-source").value === "universe") {
+    if (!$("rp-day").value) { setStatus("Download some days first (Data tab)."); return; }
+    setState("loading");
+    send({ type: "start", source: "universe", day: $("rp-day").value, symbols: $("rp-symbols").value.replace(/,/g, " ").split(/\s+/).filter(Boolean),
+      feed: $("rp-feed").value, speed: Number($("speed").value), params });
+  } else {
+    if (!$("dataset").value) { setStatus("Download a quote file first (Data tab)."); return; }
+    setState("loading");
+    send({ type: "start", dataset: $("dataset").value, speed: Number($("speed").value), params });
+  }
 };
 $("pause").onclick = () => {
   if (state === "running") { send({ type: "pause" }); setState("paused"); }
@@ -372,15 +791,6 @@ $("pause").onclick = () => {
 };
 $("stop").onclick = () => send({ type: "stop" });
 $("speed").onchange = () => send({ type: "speed", speed: Number($("speed").value) });
-$("download").onclick = () => {
-  if (!$("dl-date").value) { setStatus("Pick a trading day to download."); return; }
-  send({ type: "download", symbols: $("dl-symbols").value, date: $("dl-date").value, start: $("dl-start").value, end: $("dl-end").value });
-};
-(() => { // default the download date to the last weekday
-  const d = new Date(); do { d.setDate(d.getDate() - 1); } while (d.getDay() === 0 || d.getDay() === 6);
-  $("dl-date").value = d.toISOString().slice(0, 10);
-})();
-
 function setState(s) {
   state = s;
   $("start").disabled = s === "loading";
@@ -391,7 +801,6 @@ function setState(s) {
   renderStatusBadge();
 }
 const setStatus = (text) => { $("status").textContent = text; };
-
 function renderStatusBadge() {
   const halted = run && run.last && run.last.halted;
   let html;
@@ -403,25 +812,26 @@ function renderStatusBadge() {
   else html = `<span class="badge muted">Idle</span>`;
   $("t-status").innerHTML = html;
 }
-
 function buildTabs() {
-  const tabs = $("symbol-tabs");
-  tabs.innerHTML = "";
+  const tabs = $("symbol-tabs"); tabs.innerHTML = "";
   for (const s of run.symbols) {
     const b = document.createElement("button");
-    b.textContent = s; b.setAttribute("role", "tab");
-    b.setAttribute("aria-selected", String(s === selected));
+    b.textContent = s; b.type = "button"; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", String(s === selected));
     b.onclick = () => { selected = s; buildTabs(); scheduleDraw(); };
     tabs.appendChild(b);
   }
 }
-
-// ---- stats & tables ---------------------------------------------------------
 function setMoney(id, v) { const el = $(id); el.textContent = money(v); el.className = "v " + signClass(v); }
 function renderStats(m) {
-  setMoney("t-total", m.total); setMoney("t-realized", m.realized); setMoney("t-unrealized", m.unrealized);
+  setMoney("t-total", m.total); setMoney("t-realized", m.realized);
+  if (run.bankroll) {
+    $("t-bankroll").textContent = money(run.bankroll + m.total); $("t-bankroll").className = "v";
+    $("t-bankroll-sub").textContent = `${pct(m.total / run.bankroll * 100, 3)} on ${money0(run.bankroll)}`;
+    $("t-total-sub").textContent = `realized + open inventory at mid`;
+  }
   $("t-dd").textContent = money(m.max_drawdown);
-  $("t-fees").textContent = m.fees ? `after ${money(m.fees)} fees` : "";
+  $("t-exposure").textContent = `${money0(m.exposure)} in positions now`;
+  $("t-fees").textContent = m.fees ? `after ${money(m.fees)} fees` : `unrealized ${money(m.unrealized)}`;
   $("t-fills").textContent = m.fill_count.toLocaleString();
   $("t-shares").textContent = `${m.shares.toLocaleString()} shares traded`;
   $("t-orders").textContent = `${m.orders_placed.toLocaleString()} orders placed`;
@@ -443,25 +853,48 @@ function renderFills(fills) {
   $("fills-note").textContent = run.fills.length > 100 ? "latest 100" : "";
 }
 
+// ---- data tab ---------------------------------------------------------------------------
+function renderDataDays() {
+  renderReplayDays();
+  $("data-note").textContent = days.length ? `${days.length} days, ${days.reduce((a, d) => a + d.symbols, 0).toLocaleString()} symbol-days` : "";
+  $("data-days").innerHTML = [...days].reverse().map((d) => `<tr><td>${fmtDay(d.day)}</td><td>${d.symbols}</td><td>${d.iex || "–"}</td></tr>`).join("")
+    || `<tr><td colspan="3" class="muted">Nothing downloaded yet.</td></tr>`;
+}
+$("dd-go").onclick = () => {
+  if (!$("dd-first").value || !$("dd-last").value) { $("dd-status").textContent = "Pick the first and last day."; return; }
+  send({ type: "download_days", first: $("dd-first").value, last: $("dd-last").value, start: $("dd-start").value, end: $("dd-end").value, symbols: $("dd-symbols").value });
+};
+$("download").onclick = () => {
+  if (!$("dl-date").value) { setStatus("Pick a trading day to download."); return; }
+  send({ type: "download", symbols: $("dl-symbols").value, date: $("dl-date").value, start: $("dl-start").value, end: $("dl-end").value });
+  showTab("replay");
+};
+(() => { // default dates: the last weekday, and the two weeks before it
+  const d = new Date(); do { d.setDate(d.getDate() - 1); } while (d.getDay() === 0 || d.getDay() === 6);
+  const iso = (x) => x.toISOString().slice(0, 10);
+  $("dl-date").value = iso(d); $("dd-last").value = iso(d);
+  const f = new Date(d); f.setDate(f.getDate() - 14); $("dd-first").value = iso(f);
+})();
+
 // ---- charts -----------------------------------------------------------------
 let drawPending = false;
 function scheduleDraw() { if (!drawPending) { drawPending = true; requestAnimationFrame(() => { drawPending = false; drawAll(); }); } }
-function drawAll() { if (run) { drawPnl(); drawPrice(); } if (universe) drawUniverse(); }
+function drawAll() {
+  if (activeTab === "replay" && run) { drawPnl(); drawPrice(); }
+  if (activeTab === "backtest" && result) { drawEquity(); drawDays(); drawUniverse(); }
+}
 window.addEventListener("resize", scheduleDraw);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scheduleDraw);
 
 function setupCanvas(box) {
   const canvas = box.querySelector("canvas"), dpr = window.devicePixelRatio || 1;
   const w = box.clientWidth, h = box.clientHeight;
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-  }
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   return { ctx, w, h };
 }
-
 function niceTicks(lo, hi, count) {
   const span = hi - lo || 1, raw = span / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
@@ -469,10 +902,9 @@ function niceTicks(lo, hi, count) {
   for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) ticks.push(Math.round(v / step) * step);
   return ticks;
 }
-
-// Shared frame: recessive grid + axes, returns scale functions.
-function frame(ctx, w, h, t0, t1, y0, y1, yFmt) {
-  const pad = { l: 64, r: 16, t: 10, b: 26 };
+// Shared frame: recessive grid + axes. xTicks: [[x value, label], ...] or null for clock times.
+function frame(ctx, w, h, t0, t1, y0, y1, yFmt, xTicks) {
+  const pad = { l: 72, r: 16, t: 10, b: 26 };
   const x = (t) => pad.l + (t - t0) / ((t1 - t0) || 1) * (w - pad.l - pad.r);
   const y = (v) => pad.t + (1 - (v - y0) / ((y1 - y0) || 1)) * (h - pad.t - pad.b);
   ctx.font = "11px system-ui, sans-serif"; ctx.lineWidth = 1;
@@ -482,15 +914,16 @@ function frame(ctx, w, h, t0, t1, y0, y1, yFmt) {
     ctx.fillText(yFmt(v), pad.l - 8, y(v));
   }
   ctx.textAlign = "center"; ctx.textBaseline = "top";
-  const tickCount = Math.max(2, Math.floor((w - pad.l - pad.r) / 110));
-  for (let i = 0; i <= tickCount; i++) {
-    const t = t0 + (t1 - t0) * i / tickCount;
-    ctx.fillText(fmtTime(t), x(t), h - pad.b + 8);
+  if (xTicks) {
+    let lastX = -Infinity;
+    for (const [v, label] of xTicks) { const px = x(v); if (px - lastX < 56) continue; ctx.fillText(label, px, h - pad.b + 8); lastX = px; }
+  } else {
+    const tickCount = Math.max(2, Math.floor((w - pad.l - pad.r) / 110));
+    for (let i = 0; i <= tickCount; i++) { const t = t0 + (t1 - t0) * i / tickCount; ctx.fillText(fmtTime(t), x(t), h - pad.b + 8); }
   }
   ctx.strokeStyle = css("--axis"); ctx.beginPath(); ctx.moveTo(pad.l, h - pad.b + .5); ctx.lineTo(w - pad.r, h - pad.b + .5); ctx.stroke();
   return { x, y, pad };
 }
-
 function line(ctx, pts, x, y, idx, color, step) {
   ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
   ctx.beginPath(); let on = false, prevY = null;
@@ -498,17 +931,12 @@ function line(ctx, pts, x, y, idx, color, step) {
     const v = p[idx];
     if (v == null) { on = false; continue; }
     const px = x(p[0]), py = y(v);
-    if (!on) { ctx.moveTo(px, py); on = true; }
-    else { if (step && prevY != null) ctx.lineTo(px, prevY); ctx.lineTo(px, py); }
+    if (!on) { ctx.moveTo(px, py); on = true; } else { if (step && prevY != null) ctx.lineTo(px, prevY); ctx.lineTo(px, py); }
     prevY = py;
   }
   ctx.stroke();
 }
-
-function timeRange() {
-  const t1 = run.last ? run.last.t : run.start;
-  return [run.start, Math.max(t1, run.start + 1)];
-}
+function timeRange() { const t1 = run.last ? run.last.t : run.start; return [run.start, Math.max(t1, run.start + 1)]; }
 
 function drawPnl() {
   const box = $("pnl-chart"), { ctx, w, h } = setupCanvas(box), pts = run.pnl;
@@ -521,10 +949,9 @@ function drawPnl() {
   ctx.beginPath(); ctx.moveTo(f.pad.l, Math.round(f.y(0)) + .5); ctx.lineTo(w - f.pad.r, Math.round(f.y(0)) + .5); ctx.stroke(); ctx.setLineDash([]);
   line(ctx, pts, f.x, f.y, 2, css("--series-2"));
   line(ctx, pts, f.x, f.y, 1, css("--series-1"));
-  box._hover = { pts, f, rows: (p) => [["--series-1", "Total", money(p[1])], ["--series-2", "Realized", money(p[2])]] };
+  box._hover = { pts, f, title: (p) => `${fmtTime(p[0])} ET`, rows: (p) => [["--series-1", "Total", money(p[1])], ["--series-2", "Realized", money(p[2])]] };
   drawHover(box);
 }
-
 function drawPrice() {
   const box = $("price-chart"), { ctx, w, h } = setupCanvas(box);
   const pts = run.prices[selected] || [];
@@ -535,17 +962,14 @@ function drawPrice() {
   for (const p of pts) for (let i = 1; i <= 4; i++) if (p[i] != null) { lo = Math.min(lo, p[i]); hi = Math.max(hi, p[i]); }
   const padV = Math.max((hi - lo) * 0.08, 0.02); lo -= padV; hi += padV;
   const f = frame(ctx, w, h, t0, t1, lo, hi, (v) => v.toFixed(2));
-  // Market bid-ask band.
   ctx.fillStyle = css("--band"); ctx.beginPath();
   pts.forEach((p, i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, f.x(p[0]), f.y(p[2])));
   for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(f.x(pts[i][0]), f.y(pts[i][1]));
   ctx.closePath(); ctx.fill();
   ctx.lineWidth = 1; ctx.strokeStyle = css("--band-edge");
   for (const idx of [1, 2]) { ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, f.x(p[0]), f.y(p[idx]))); ctx.stroke(); }
-  // Our resting quotes (step lines: they hold until requoted).
   line(ctx, pts, f.x, f.y, 3, css("--series-1"), true);
   line(ctx, pts, f.x, f.y, 4, css("--series-2"), true);
-  // Fill markers with a 2px surface ring.
   const surface = css("--surface-1");
   for (const fl of run.fills) {
     if (fl.symbol !== selected || fl.t < t0) continue;
@@ -553,18 +977,74 @@ function drawPrice() {
     ctx.beginPath();
     if (up) { ctx.moveTo(px, py - r); ctx.lineTo(px + r, py + r * 0.8); ctx.lineTo(px - r, py + r * 0.8); }
     else { ctx.moveTo(px, py + r); ctx.lineTo(px + r, py - r * 0.8); ctx.lineTo(px - r, py - r * 0.8); }
-    ctx.closePath();
-    ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
+    ctx.closePath(); ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
     ctx.fillStyle = css(up ? "--series-1" : "--series-2"); ctx.fill();
   }
-  box._hover = { pts, f, rows: (p) => [
-    ["--band-edge", "Market", `${price(p[1])} × ${price(p[2])}`],
-    ["--series-1", "Our bid", price(p[3])], ["--series-2", "Our ask", price(p[4])],
-  ] };
+  box._hover = { pts, f, title: (p) => `${fmtTime(p[0])} ET`, rows: (p) => [
+    ["--band-edge", "Market", `${price(p[1])} × ${price(p[2])}`], ["--series-1", "Our bid", price(p[3])], ["--series-2", "Our ask", price(p[4])]] };
   drawHover(box);
 }
 
-// ---- universe ------------------------------------------------------------------
+// Bankroll across the run: days laid end to end, x = day index + fraction of that day's window.
+function drawEquity() {
+  const box = $("equity-chart"), { ctx, w, h } = setupCanvas(box), s = result.summary;
+  const pts = []; let bank = s.bankroll;
+  s.days.forEach((d, i) => {
+    const c = d.curve && d.curve.length ? d.curve : [[0, d.pnl, 0]];
+    const t0 = c[0][0], t1 = c[c.length - 1][0] || t0 + 1;
+    if (!pts.length) pts.push([i, bank, d.day, null]);
+    for (const p of c) pts.push([i + (c.length > 1 ? (p[0] - t0) / ((t1 - t0) || 1) : 1), bank + p[1], d.day, p[0] || null]);
+    bank += d.pnl;
+  });
+  if (!pts.length) { box._hover = null; return; }
+  let lo = Math.min(...pts.map((p) => p[1]), s.bankroll), hi = Math.max(...pts.map((p) => p[1]), s.bankroll);
+  const padV = Math.max((hi - lo) * 0.1, 1); lo -= padV; hi += padV;
+  const xTicks = s.days.map((d, i) => [i + 0.5, fmtDayShort(d.day)]);
+  const f = frame(ctx, w, h, 0, s.days.length, lo, hi, (v) => money0(v), xTicks);
+  // Day boundaries.
+  ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1;
+  for (let i = 1; i < s.days.length; i++) { const px = Math.round(f.x(i)) + .5; ctx.beginPath(); ctx.moveTo(px, f.pad.t); ctx.lineTo(px, h - f.pad.b); ctx.stroke(); }
+  // Starting bankroll reference.
+  ctx.strokeStyle = css("--axis"); ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(f.pad.l, Math.round(f.y(s.bankroll)) + .5); ctx.lineTo(w - f.pad.r, Math.round(f.y(s.bankroll)) + .5); ctx.stroke(); ctx.setLineDash([]);
+  line(ctx, pts, f.x, f.y, 1, css("--series-1"));
+  box._hover = { pts, f, title: (p) => `${fmtDay(p[2])}${p[3] ? `, ${fmtTime(p[3])} ET` : ""}`,
+    rows: (p) => [["--series-1", "Bankroll", money(p[1])], ["--axis", "vs start", `${money(p[1] - s.bankroll)} (${pct((p[1] - s.bankroll) / s.bankroll * 100, 3)})`]] };
+  drawHover(box);
+}
+function drawDays() {
+  const box = $("days-chart"), { ctx, w, h } = setupCanvas(box), ds = result.summary.days;
+  if (!ds.length) { box._bars = []; return; }
+  let lo = Math.min(0, ...ds.map((d) => d.pnl)), hi = Math.max(0, ...ds.map((d) => d.pnl));
+  const padV = Math.max((hi - lo) * 0.1, 1); lo -= padV; hi += padV;
+  const xTicks = ds.map((d, i) => [i + 0.5, fmtDayShort(d.day)]);
+  const f = frame(ctx, w, h, 0, ds.length, lo, hi, (v) => money0(v), xTicks);
+  const slot = f.x(1) - f.x(0), bw = Math.max(2, Math.min(36, slot - 2)), zero = f.y(0);
+  box._bars = [];
+  ds.forEach((d, i) => {
+    const cx = f.x(i + 0.5), top = Math.min(zero, f.y(d.pnl)), ht = Math.max(1, Math.abs(f.y(d.pnl) - zero));
+    ctx.fillStyle = css(d.pnl >= 0 ? "--series-1" : "--series-2");
+    const r = Math.min(4, bw / 2, ht);
+    ctx.beginPath();
+    if (d.pnl >= 0) { ctx.moveTo(cx - bw / 2, zero); ctx.lineTo(cx - bw / 2, top + r); ctx.quadraticCurveTo(cx - bw / 2, top, cx - bw / 2 + r, top); ctx.lineTo(cx + bw / 2 - r, top); ctx.quadraticCurveTo(cx + bw / 2, top, cx + bw / 2, top + r); ctx.lineTo(cx + bw / 2, zero); }
+    else { const bot = top + ht; ctx.moveTo(cx - bw / 2, zero); ctx.lineTo(cx - bw / 2, bot - r); ctx.quadraticCurveTo(cx - bw / 2, bot, cx - bw / 2 + r, bot); ctx.lineTo(cx + bw / 2 - r, bot); ctx.quadraticCurveTo(cx + bw / 2, bot, cx + bw / 2, bot - r); ctx.lineTo(cx + bw / 2, zero); }
+    ctx.closePath(); ctx.fill();
+    box._bars.push({ x0: f.x(i), x1: f.x(i + 1), d });
+  });
+  ctx.strokeStyle = css("--axis"); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(f.pad.l, Math.round(zero) + .5); ctx.lineTo(w - f.pad.r, Math.round(zero) + .5); ctx.stroke();
+  const tip = box.querySelector(".tip"), m = box._mouseXY;
+  const hit = m && box._bars.find((b) => m[0] >= b.x0 && m[0] < b.x1);
+  if (!hit) { tip.style.display = "none"; return; }
+  const d = hit.d;
+  tip.innerHTML = `<div class="muted">${fmtDay(d.day)}</div><div class="row">P&amp;L<b style="margin-left:auto; padding-left:12px">${money(d.pnl)}</b></div>` +
+    `<div class="row">Shares<b style="margin-left:auto; padding-left:12px">${Math.round(d.shares).toLocaleString()}</b></div>` +
+    `<div class="row">Symbols up<b style="margin-left:auto; padding-left:12px">${d.up_symbols ?? "–"} of ${d.symbols}</b></div>`;
+  tip.style.display = "block";
+  const mid = (hit.x0 + hit.x1) / 2, left = mid + 14 + tip.offsetWidth > box.clientWidth ? mid - 14 - tip.offsetWidth : mid + 14;
+  tip.style.left = `${left}px`; tip.style.top = "8px";
+}
+
+// ---- per-symbol table + scatter ------------------------------------------------------------
 const UNIVERSE_COLS = [
   ["symbol", "Symbol", null], ["price", "Price", (v) => v.toFixed(2)],
   ["spread_bps", "Spread (bps)", (v) => v.toFixed(1)], ["one_tick_pct", "1-tick %", (v) => v.toFixed(0)],
@@ -575,14 +1055,10 @@ const UNIVERSE_COLS = [
   ["markout_30s", "30s ¢", (v) => v.toFixed(2)],
 ];
 const SIGNED = new Set(["pnl", "pnl_per_share_cents", "markout_fill", "markout_1s", "markout_30s"]);
-
 function renderUniverse() {
-  const u = universe, syms = u.symbols;
-  const pnl = syms.reduce((a, s) => a + s.pnl, 0), shares = syms.reduce((a, s) => a + s.shares, 0);
+  const syms = result.symbols;
   const up = syms.filter((s) => s.pnl > 0).length;
-  $("universe-note").textContent = `${syms.length} symbols × ${u.days.length} days (${u.days[0]} to ${u.days[u.days.length - 1]}), ` +
-    `${money(pnl)} total, ${shares ? (pnl / shares * 100).toFixed(2) : "0"}¢/share, ${up} symbols up` +
-    (u.errors ? `, ${u.errors} replays failed` : "");
+  $("universe-note").textContent = `${syms.length} symbols, ${up} up`;
   $("universe-head").innerHTML = "<tr>" + UNIVERSE_COLS.map(([k, label]) =>
     `<th data-key="${k}" style="cursor:pointer" aria-sort="${universeSort.key === k ? (universeSort.desc ? "descending" : "ascending") : "none"}">${label}${universeSort.key === k ? (universeSort.desc ? " ▾" : " ▴") : ""}</th>`).join("") + "</tr>";
   for (const th of $("universe-head").querySelectorAll("th")) th.onclick = () => {
@@ -598,18 +1074,16 @@ function renderUniverse() {
     return desc ? -c : c;
   });
   $("universe-rows").innerHTML = sorted.map((s) => "<tr>" + UNIVERSE_COLS.map(([k, , fmt]) => {
-    const v = s[k];
-    const text = v == null ? "–" : fmt ? fmt(v) : v;
+    const v = s[k], text = v == null ? "–" : fmt ? fmt(v) : v;
     return `<td class="${SIGNED.has(k) && v != null ? signClass(v) : ""}">${text}</td>`;
   }).join("") + "</tr>").join("");
   scheduleDraw();
 }
-
 function drawUniverse() {
   const box = $("universe-chart"), { ctx, w, h } = setupCanvas(box);
-  const pts = universe.symbols.filter((s) => s.spread_bps > 0 && s.pnl_per_share_cents != null);
+  const pts = result.symbols.filter((s) => s.spread_bps > 0 && s.pnl_per_share_cents != null);
   if (!pts.length) { box._points = []; return; }
-  const pad = { l: 64, r: 20, t: 12, b: 34 };
+  const pad = { l: 72, r: 20, t: 12, b: 34 };
   const lx = pts.map((s) => Math.log10(s.spread_bps));
   const x0 = Math.floor(Math.min(...lx) * 4) / 4, x1 = Math.ceil(Math.max(...lx) * 4) / 4 || x0 + 1;
   let y0 = Math.min(0, ...pts.map((s) => s.pnl)), y1 = Math.max(0, ...pts.map((s) => s.pnl));
@@ -620,7 +1094,7 @@ function drawUniverse() {
   ctx.textAlign = "right"; ctx.textBaseline = "middle";
   for (const v of niceTicks(y0, y1, 5)) {
     ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(v)) + .5); ctx.lineTo(w - pad.r, Math.round(Y(v)) + .5); ctx.stroke();
-    ctx.fillText(money(v).replace(".00", ""), pad.l - 8, Y(v));
+    ctx.fillText(money0(v), pad.l - 8, Y(v));
   }
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   for (const v of [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200]) {
@@ -638,15 +1112,11 @@ function drawUniverse() {
     ctx.globalAlpha = 0.75; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
     ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
   }
-  // Name the biggest winners and losers; the rest are in the tooltip and table.
   const named = [...box._points].sort((a, b) => Math.abs(b.s.pnl) - Math.abs(a.s.pnl)).slice(0, 6);
-  ctx.fillStyle = css("--text-primary"); ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.font = "11px system-ui, sans-serif";
+  ctx.fillStyle = css("--text-primary"); ctx.textAlign = "left"; ctx.textBaseline = "middle";
   for (const p of named) ctx.fillText(p.s.symbol, p.x + p.r + 3, p.y);
   const tip = box.querySelector(".tip"), m = box._mouseXY;
-  const hit = m && box._points.reduce((best, p) => {
-    const d = Math.hypot(p.x - m[0], p.y - m[1]);
-    return d <= Math.max(p.r, 8) + 4 && (!best || d < best.d) ? { p, d } : best;
-  }, null);
+  const hit = m && box._points.reduce((best, p) => { const d = Math.hypot(p.x - m[0], p.y - m[1]); return d <= Math.max(p.r, 8) + 4 && (!best || d < best.d) ? { p, d } : best; }, null);
   if (!hit) { tip.style.display = "none"; return; }
   const s = hit.p.s;
   ctx.beginPath(); ctx.arc(hit.p.x, hit.p.y, hit.p.r + 2, 0, Math.PI * 2); ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 1.5; ctx.stroke();
@@ -659,17 +1129,17 @@ function drawUniverse() {
   const left = hit.p.x + 14 + tip.offsetWidth > box.clientWidth ? hit.p.x - 14 - tip.offsetWidth : hit.p.x + 14;
   tip.style.left = `${left}px`; tip.style.top = `${Math.max(4, Math.min(hit.p.y - 20, box.clientHeight - tip.offsetHeight - 4))}px`;
 }
-(() => {
-  const box = $("universe-chart");
+
+// ---- hover wiring ------------------------------------------------------------------------
+for (const id of ["universe-chart", "days-chart"]) {
+  const box = $(id);
   box.addEventListener("mousemove", (e) => { const r = box.getBoundingClientRect(); box._mouseXY = [e.clientX - r.left, e.clientY - r.top]; scheduleDraw(); });
   box.addEventListener("mouseleave", () => { box._mouseXY = null; scheduleDraw(); });
-})();
-
-// Crosshair + tooltip on both charts.
-for (const id of ["pnl-chart", "price-chart"]) {
+}
+for (const id of ["pnl-chart", "price-chart", "equity-chart"]) {
   const box = $(id);
-  box.addEventListener("mousemove", (e) => { const r = box.getBoundingClientRect(); box._mouse = e.clientX - r.left; drawAll(); });
-  box.addEventListener("mouseleave", () => { box._mouse = null; box.querySelector(".tip").style.display = "none"; drawAll(); });
+  box.addEventListener("mousemove", (e) => { const r = box.getBoundingClientRect(); box._mouse = e.clientX - r.left; scheduleDraw(); });
+  box.addEventListener("mouseleave", () => { box._mouse = null; box.querySelector(".tip").style.display = "none"; scheduleDraw(); });
 }
 function drawHover(box) {
   const tip = box.querySelector(".tip"), hv = box._hover;
@@ -680,13 +1150,20 @@ function drawHover(box) {
   const ctx = box.querySelector("canvas").getContext("2d"), px = Math.round(f.x(best[0])) + .5;
   ctx.strokeStyle = css("--axis"); ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(px, f.pad.t); ctx.lineTo(px, box.clientHeight - f.pad.b); ctx.stroke();
-  tip.innerHTML = `<div class="muted">${fmtTime(best[0])} ET</div>` + hv.rows(best).map(([c, k, v]) =>
+  tip.innerHTML = `<div class="muted">${hv.title(best)}</div>` + hv.rows(best).map(([c, k, v]) =>
     `<div class="row"><i class="sw-line" style="background:var(${c})"></i>${k}<b style="margin-left:auto; padding-left:12px">${v}</b></div>`).join("");
   tip.style.display = "block";
   const left = px + 12 + tip.offsetWidth > box.clientWidth ? px - 12 - tip.offsetWidth : px + 12;
   tip.style.left = `${left}px`; tip.style.top = "8px";
 }
 
+(() => { // explanations on or off, remembered between visits
+  const box = $("show-help"), saved = localStorage.getItem("mm-show-help");
+  if (saved !== null) box.checked = saved === "1";
+  const apply = () => { $("params").classList.toggle("compact", !box.checked); localStorage.setItem("mm-show-help", box.checked ? "1" : "0"); };
+  box.onchange = apply; apply();
+})();
+sourceChanged();
 connect();
 </script>
 </body>

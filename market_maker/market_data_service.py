@@ -46,11 +46,17 @@ class AlpacaAuthError(Exception):
 
 
 class AlpacaMarketDataSource(MarketDataSource):
-    SOCKET_URL = "wss://stream.data.alpaca.markets/v2/iex"
+    # IEX is the only real-time feed on Alpaca's free plan: one exchange's book,
+    # usually wider than the consolidated (SIP) quote. SIP needs a paid plan.
+    FEEDS = ("iex", "sip")
+    SOCKET_URL = "wss://stream.data.alpaca.markets/v2/{feed}"
 
     def __init__(self, api_config: dict, connect_fn=None, initial_backoff: float = 1.0,
                  max_backoff: float = 60.0):
         self.api_config = api_config
+        self.feed = (api_config.get("data_feed") or "iex").lower()
+        if self.feed not in self.FEEDS:
+            raise ValueError(f"api.data_feed must be one of {self.FEEDS}, not {self.feed!r}")
         self.websocket = None
         self.running = False
         # Injectable for tests; defaults to websockets.connect.
@@ -91,7 +97,7 @@ class AlpacaMarketDataSource(MarketDataSource):
             backoff = min(backoff * 2, self.max_backoff)
 
     async def _run_session(self, symbols: List[str], callback: Callable):
-        async with self._connect_fn(self.SOCKET_URL) as ws:
+        async with self._connect_fn(self.SOCKET_URL.format(feed=self.feed)) as ws:
             self.websocket = ws
             await ws.recv()  # [{"T":"success","msg":"connected"}]
             await ws.send(json.dumps({
