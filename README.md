@@ -25,7 +25,9 @@ On each quote refresh, the strategy:
 
 A symbol is requoted every `order_refresh_seconds`, or straight away when its mid moves `requote_threshold_bps` from where it was last quoted.
 
-Fills are applied to `PositionManager` incrementally, so partially filled orders are counted exactly once. If a daily P&L limit halts trading, every resting order is cancelled and the strategy stops requoting until the next day's reset. Stopping the bot with Ctrl+C also cancels every order it placed before exiting.
+Fills are applied to `PositionManager` incrementally, so partially filled orders are counted exactly once. If a daily P&L limit halts trading, every resting order is cancelled and the strategy stops requoting until the next day's reset. Stopping the bot with Ctrl+C also cancels every order it placed, retrying for up to 15 seconds until the broker confirms, and logs any order that may still be live.
+
+A cancelled order stays tracked until the broker reports it finished, because Alpaca cancels asynchronously and the order can still fill in the meantime. If a cancel fails, or an accepted one still hasn't gone through by the next requote, the strategy holds off placing another order on that side.
 
 The live quote stream reconnects automatically with exponential backoff (1s up to 60s) if the websocket drops, and stops retrying only if Alpaca rejects the credentials. One-sided or crossed quotes (e.g. a bid of 0, common on IEX) are ignored rather than used for pricing, and if a symbol's quotes stop arriving for `max_quote_age_seconds`, its orders are cancelled until data resumes.
 

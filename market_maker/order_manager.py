@@ -314,6 +314,8 @@ class OrderManager:
         self.position_manager = position_manager
         self.active_orders: Dict[str, dict] = {}
         self.debug = debug
+        self._accepting_orders = True
+        self._submitting = 0  # submissions sent to the broker but not yet answered
 
         if client is not None:
             self.client = client
@@ -326,7 +328,11 @@ class OrderManager:
             self.client = AlpacaTradingClient(api_config)
 
     async def place_limit_order(self, symbol: str, side: str, quantity: int, price: float):
-        """Place a limit order"""
+        """Place a limit order. Returns None without placing it after stop_accepting_orders()."""
+        if not self._accepting_orders:
+            logger.info(f"Shutting down: not placing {side} {quantity} {symbol} @ ${price:.2f}")
+            return None
+        self._submitting += 1
         try:
             order_request = {
                 "symbol": symbol,
@@ -357,6 +363,16 @@ class OrderManager:
         except Exception as e:
             logger.error(f"Error placing limit order: {e}")
             raise
+        finally:
+            self._submitting -= 1
+
+    def stop_accepting_orders(self):
+        """Refuse new orders from now on, so shutdown can't race a requote."""
+        self._accepting_orders = False
+
+    def has_open_orders(self) -> bool:
+        """Whether any order may still be live at the broker, including one still being submitted."""
+        return bool(self.active_orders) or self._submitting > 0
 
     def _apply_fills(self, order_details: dict, order) -> None:
         """Apply any fills on `order` not yet reflected in PositionManager."""
@@ -386,40 +402,67 @@ class OrderManager:
                 order = await self.client.get_order(order_id)
                 if order is None:
                     continue
-                order_details = self.active_orders[order_id]
+                order_details = details
                 self._apply_fills(order_details, order)
                 status = _status_str(order.status)
                 order_details["status"] = status
                 if status in TERMINAL_STATUSES:
-                    del self.active_orders[order_id]
+                    self.active_orders.pop(order_id, None)
             except Exception as e:
                 logger.error(f"Error updating order {order_id}: {e}")
 
-    async def cancel_order(self, order_id: str):
-        """Cancel one order, then look it up once more so shares that filled
-        before the cancel took effect still reach PositionManager."""
+    async def cancel_order(self, order_id: str) -> bool:
+        """Ask the broker to cancel one order, and pick up any shares it filled first.
+
+        The order stays in ``active_orders`` until the broker reports it
+        finished: Alpaca cancels asynchronously, so it can still fill while
+        ``pending_cancel``, and a request that fails leaves it working. Later
+        update_order_status() calls pick up those fills and drop it.
+
+        Returns whether it is reasonable to place a replacement: True if the
+        order is finished or the broker just accepted the cancel, False if the
+        request failed or an earlier accepted cancel still hasn't gone through.
+        """
         order_details = self.active_orders.get(order_id)
         if order_details is None:
-            return
-        try:
-            await self.client.cancel_order(order_id)
-        except Exception as e:
-            # Usually means the order already finished; reconcile below either way.
-            logger.warning(f"Error cancelling order {order_id}: {e}")
+            return True
+        already_requested = order_details.get("cancel_requested", False)
+        accepted = already_requested
+        if order_details["status"] != "pending_cancel":
+            try:
+                await self.client.cancel_order(order_id)
+                accepted = order_details["cancel_requested"] = True
+            except Exception as e:
+                # Often means the order already finished; the lookup below tells.
+                accepted = False
+                logger.warning(f"Error cancelling order {order_id}: {e}")
         try:
             order = await self.client.get_order(order_id)
             if order is not None:
                 self._apply_fills(order_details, order)
+                order_details["status"] = _status_str(order.status)
+            if order is None or order_details["status"] in TERMINAL_STATUSES:
+                self.active_orders.pop(order_id, None)
+                return True
         except Exception as e:
-            logger.error(f"Error reconciling fills for cancelled order {order_id}: {e}")
-        self.active_orders.pop(order_id, None)
+            logger.error(f"Error looking up order {order_id} after cancelling it: {e}")
+        return accepted and not already_requested
 
     async def cancel_all_orders(self, symbol: Optional[str] = None):
-        """Cancel all active orders, optionally for a specific symbol."""
+        """Request a cancel for all active orders, optionally for a specific symbol.
+
+        Orders the broker hasn't confirmed as finished stay active; call again
+        to retry the ones whose request failed.
+        """
         for order_id, order_details in list(self.active_orders.items()):
             if symbol is None or order_details["symbol"] == symbol:
                 await self.cancel_order(order_id)
-        logger.info(f"Cancelled all orders{' for ' + symbol if symbol else ''}")
+        scope = f" for {symbol}" if symbol else ""
+        remaining = len(self.get_active_orders(symbol))
+        if remaining:
+            logger.info(f"Requested cancel of all orders{scope}; {remaining} not confirmed yet")
+        else:
+            logger.info(f"Cancelled all orders{scope}")
 
     def get_active_orders(self, symbol: Optional[str] = None) -> List[dict]:
         """Get all active orders, optionally filtered by symbol"""
