@@ -736,13 +736,20 @@ def summarize_sweep(rows: List[dict], combos: List[Dict[str, object]], train_day
             line[f"{label}_cents_per_share"] = round(pnl / shares * 100, 3) if shares else None
             line[f"{label}_symbols_up"] = sum(1 for v in symbols.values() if v["pnl"] > 0)
             line[f"{label}_symbols"] = len(symbols)
-            line[f"{label}_t"] = t_stat([r["pnl"] or 0 for r in picked])
+            line[f"{label}_t"] = t_stat(day_totals(picked, row_pnl))
+            markouts = day_totals(picked, row_markout)
+            line[f"{label}_markout"] = round(sum(markouts), 2)
+            line[f"{label}_markout_t"] = t_stat(markouts)
         out.append(line)
     return out
 
 
-def rolling_walk_forward(rows: List[dict], combos: List[Dict[str, object]], lookback: int) -> dict:
-    """Each day, trade the config that made the most over the previous `lookback` days.
+def rolling_walk_forward(rows: List[dict], combos: List[Dict[str, object]], lookback: int,
+                         choose_by: str = "pnl") -> dict:
+    """Each day, trade the config that did best over the previous `lookback` days.
+
+    choose_by: "pnl", or "markout" to pick on the less noisy 30-second mark
+    (see row_markout). Results are P&L either way.
 
     This is how settings would really be chosen: from recent results only,
     then lived with for a day. Returns the day-by-day choices and the
@@ -752,38 +759,59 @@ def rolling_walk_forward(rows: List[dict], combos: List[Dict[str, object]], look
     days = sorted({r["day"] for r in rows})
     if not 0 < lookback < len(days):
         raise ValueError(f"lookback must be between 1 and {len(days) - 1} days")
+    value = {"pnl": row_pnl, "markout": row_markout}[choose_by]
     daily: Dict[tuple, float] = {}
-    by_cfg_day: Dict[tuple, List[float]] = {}
+    score: Dict[tuple, float] = {}
     for r in rows:
         if r.get("error") or r.get("pnl") is None:
             continue
         key = (int(r["config_id"]), r["day"])
         daily[key] = daily.get(key, 0.0) + r["pnl"]
-        by_cfg_day.setdefault(key, []).append(r["pnl"])
-    steps, chosen_values = [], []
+        score[key] = score.get(key, 0.0) + value(r)
+    steps = []
     for i in range(lookback, len(days)):
         window = days[i - lookback:i]
-        best = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in window))
+        best = max(range(len(combos)), key=lambda c: sum(score.get((c, d), 0.0) for d in window))
         pnl = daily.get((best, days[i]), 0.0)
         steps.append({"day": days[i], "config_id": best, "params": combos[best], "pnl": round(pnl, 2)})
-        chosen_values.extend(by_cfg_day.get((best, days[i]), []))
     test_days = days[lookback:]
     hindsight = max(range(len(combos)), key=lambda c: sum(daily.get((c, d), 0.0) for d in test_days))
     return {
         "steps": steps,
         "pnl": round(sum(s["pnl"] for s in steps), 2),
-        "t": t_stat(chosen_values),
+        "t": t_stat([s["pnl"] for s in steps]),
         "hindsight": {"config_id": hindsight, "params": combos[hindsight],
                       "pnl": round(sum(daily.get((hindsight, d), 0.0) for d in test_days), 2)},
     }
 
 
+def row_pnl(row: dict) -> float:
+    return row["pnl"] or 0.0
+
+
+def row_markout(row: dict) -> float:
+    """Dollars made on the row's fills, each marked to the mid 30 seconds later.
+
+    P&L also carries whatever the inventory did afterwards, which is mostly
+    noise. This keeps the part the quoting controls, so it separates settings
+    with far fewer days.
+    """
+    return (row.get("markout_30s") or 0.0) * (row.get("shares") or 0) / 100
+
+
+def day_totals(rows: Iterable[dict], value: Callable[[dict], float]) -> List[float]:
+    totals: Dict[str, float] = {}
+    for r in rows:
+        totals[r["day"]] = totals.get(r["day"], 0.0) + value(r)
+    return [totals[d] for d in sorted(totals)]
+
+
 def t_stat(values: Sequence[float]) -> Optional[float]:
     """Mean over its standard error: how many standard errors the total is from zero.
 
-    Each value is one symbol-day. Symbols on the same day share the market's
-    moves, so the true uncertainty is somewhat larger; treat |t| below ~2 as
-    no evidence either way.
+    Pass one value per day (see day_totals), not per symbol: symbols share the
+    market's moves within a day, so they aren't independent. Treat |t| below
+    ~2 as no evidence either way.
     """
     if len(values) < 2:
         return None
@@ -911,7 +939,10 @@ def format_portfolio(summary: dict) -> str:
 
 def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
     lines = ["  ".join(f"{p:>14}" for p in params) +
-             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}{'Test t':>8}"]
+             f"{'Train P&L':>11}{'c/sh':>7}{'Up':>7}{'Test P&L':>11}{'c/sh':>7}{'Up':>7}{'Test t':>8}{'30s mark':>11}{'Mark t':>8}"]
+    def t(v):
+        return f"{v:8.2f}" if v is not None else f"{'-':>8}"
+
     for line in sorted(summary, key=lambda l: l["train_pnl"], reverse=True):
         def cps(v):
             return f"{v:7.2f}" if v is not None else f"{'-':>7}"
@@ -920,7 +951,7 @@ def format_sweep(summary: List[dict], params: Sequence[str]) -> str:
                      f"{line['train_symbols_up']:>4}/{line['train_symbols']:<2}"
                      f"{line['test_pnl']:>11.2f}{cps(line['test_cents_per_share'])}"
                      f"{line['test_symbols_up']:>4}/{line['test_symbols']:<2}"
-                     + (f"{line['test_t']:>8.2f}" if line.get("test_t") is not None else f"{'-':>8}"))
+                     f"{t(line['test_t'])}{line['test_markout']:>11.2f}{t(line['test_markout_t'])}")
     return "\n".join(lines)
 
 
@@ -1031,6 +1062,8 @@ def main(argv=None):
     w.add_argument("--out", default=os.path.join(ROOT, "sweep.csv"), help="every row, with config_id")
     w.add_argument("--lookback", type=int,
                    help="also walk forward: each day, use the config that did best over this many prior days")
+    w.add_argument("--choose-by", choices=("pnl", "markout"), default="pnl",
+                   help="what 'did best' means for --lookback: P&L, or fills marked 30 seconds later (less noisy)")
 
     s = sub.add_parser("select", help="walk-forward symbol selection from a results CSV")
     s.add_argument("--results", default=os.path.join(ROOT, "results.csv"))
@@ -1094,12 +1127,13 @@ def main(argv=None):
         days = sorted({r["day"] for r in rows})
         print(f"\nDone in {time.perf_counter() - started:.0f}s; rows in {args.out}")
         print(f"Train: {', '.join(days[:args.train_days])}   Test: {', '.join(days[args.train_days:])}")
-        print("Sorted by training P&L. 'Up' = symbols with positive P&L. 'Test t' = test P&L in standard\n"
-              "errors of symbol-day P&L from zero; below about 2 is indistinguishable from luck.\n")
+        print("Sorted by training P&L. 'Up' = symbols with positive P&L. '30s mark' = test-day fills marked to\n"
+              "the mid 30 seconds later, in dollars: less noisy than P&L. Each t is the total before it in\n"
+              "standard errors from zero, over days; below about 2 is indistinguishable from luck.\n")
         print(format_sweep(summary, list(grid)))
         if args.lookback:
-            wf = rolling_walk_forward(rows, combos, args.lookback)
-            print(f"\nWalk forward, choosing each day on the previous {args.lookback}:")
+            wf = rolling_walk_forward(rows, combos, args.lookback, args.choose_by)
+            print(f"\nWalk forward, choosing each day by {args.choose_by} over the previous {args.lookback}:")
             for step in wf["steps"]:
                 params = ", ".join(f"{k}={v}" for k, v in step["params"].items())
                 print(f"  {step['day']}  {params:<50} {step['pnl']:>9.2f}")

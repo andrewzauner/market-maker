@@ -160,7 +160,12 @@ python -m market_maker.universe download --feed iex --days 2026-12-14 2026-12-18
 python -m market_maker.universe backtest --view iex --set vol_spread_factor=3 --set min_spread_bps=10
 ```
 
-Sweeps print a **t-statistic** for each setting's test-period P&L: the total in standard errors of symbol-day P&L away from zero. Below about 2, the result can't be told apart from luck. Symbols on the same day share the market's moves, so even that understates the noise a little. `--lookback N` adds a rolling walk-forward. Each day it trades the setting that did best over the previous N days, then reports the total next to the best setting in hindsight, which no one could have chosen in advance.
+Sweeps report two measures for the test days, each with a **t-statistic** (how many standard errors the total is from zero, counting one value per day because symbols move together). Below about 2, a result can't be told apart from luck.
+
+- **P&L** is what you would have made, but most of its day-to-day movement comes from inventory drifting after the trade.
+- **30s mark** is every fill marked to the mid 30 seconds later, in dollars. It isolates how good the fills were, so it separates settings with far fewer days.
+
+`--lookback N` adds a rolling walk-forward. Each day it trades the setting that did best over the previous N days (`--choose-by pnl` or `markout`), then reports the total next to the best setting in hindsight, which no one could have chosen in advance.
 
 The download is about 1.6 GB and 19 million quotes for 74 symbols over 5 days, and takes about 30 minutes. It stays under Alpaca's free-plan limit of 200 requests a minute. Each symbol is replayed on its own with SPY (thinned to one quote a second) as the market-bias benchmark. For every symbol-day the results record what the market looked like: price, quoted spread in cents and bps, how often the spread was one cent, size at the best price, how many times a minute lit volume turned that queue over, and one-minute volatility. Next to that they record fills, P&L and markouts. The portfolio limits apply across symbols in live trading but per symbol here, so read the results as what each name contributes.
 
@@ -176,7 +181,7 @@ Scaling the spread to each symbol's volatility removes most of the loss across e
 
 `config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum), with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
-Two other ideas were tested on these 5 days and dropped, because both lost money:
+Two other ideas were tested on these 5 days and dropped, because both lost money (the t-statistics here count symbol-days, so they are somewhat overstated):
 
 - **Leaning quotes with the last few seconds' move** (momentum). Mild settings were noise. A weight of 2 lost $618 on the test days (t = -5.3), because leaning toward the move puts the aggressive quote where the price is running.
 - **Exiting aged inventory at the best price**: once a position was 10-120 seconds old, the reducing order joined the touch. This lost $175-$509 on the test days (t = -3 to -7). An order at the best price gets the toxic fills, whatever it is for.
@@ -220,7 +225,7 @@ Uses `config.json` (or environment variables). With `"debug": false` and real cr
 pytest
 ```
 
-137 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, portfolio totals and the run database, and the dashboard's replay runner, multi-day backtests and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
+149 unit tests cover `ConfigManager`, `PositionManager`, `RiskManager`, `OrderManager` (including partial fills and the Alpaca request adapter), `MarketDataService` (including the Alpaca stream protocol, reconnects and quote validation, against a fake websocket), the core quoting logic in `MarketMakingStrategy`, the risk-halt, stale-quote and shutdown handling, the quote-replay backtester, trade-print fills, markouts and downloader, the universe download, batch backtest, sweep and walk-forward selection, portfolio totals and the run database, and the dashboard's replay runner, multi-day backtests and server, all against simulated/fake dependencies — no network access required. GitHub Actions runs them on every push to `main` and every pull request (Python 3.11–3.13).
 
 ## Configuration reference
 

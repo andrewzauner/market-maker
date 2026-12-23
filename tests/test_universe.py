@@ -304,3 +304,21 @@ def test_store_round_trips_a_run(tmp_path):
     assert run["summary"]["total_pnl"] == 3.0 and run["day_results"][0]["curve"] == [[0, 3.0, 10.0]]
     assert run["rows"][0]["symbol"] == "A" and run["rows"][0]["halted"] is False
     assert [r["id"] for r in store.list_runs()] == [run_id]
+
+
+def test_sweep_reports_markouts_by_day_and_walk_forward_can_choose_on_them():
+    combos = [{"k": "a"}, {"k": "b"}]
+    rows = []
+    # a's P&L looks better early on, but its fills go bad within 30 seconds; b's don't.
+    for day, a, b in [("d1", 9, 1), ("d2", 9, 1), ("d3", -5, 2), ("d4", -5, 4)]:
+        for symbol in ("X", "Y"):
+            rows.append({"config_id": 0, "day": day, "symbol": symbol, "pnl": a, "shares": 100, "fills": 1, "markout_30s": -2.0})
+            rows.append({"config_id": 1, "day": day, "symbol": symbol, "pnl": b, "shares": 100, "fills": 1, "markout_30s": 1.0})
+
+    a, b = u.summarize_sweep(rows, combos, train_days=2)
+    assert a["test_markout"] == -8.0 and b["test_markout"] == 4.0  # 4 rows x 100 shares x cents
+    assert b["test_t"] == 3.0  # day totals 4 and 8: mean 6 over a standard error of 2
+    assert "30s mark" in u.format_sweep([a, b], ["k"])
+
+    assert u.rolling_walk_forward(rows, combos, lookback=2)["pnl"] == -20  # a, both days
+    assert u.rolling_walk_forward(rows, combos, lookback=2, choose_by="markout")["pnl"] == 12
