@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Union
 
 from market_maker.config_manager import ConfigManager
+from market_maker.costs import CostModel
 from market_maker.download_quotes import trades_path_for
 from market_maker.market_data_service import MarketDataService, parse_alpaca_timestamp
 from market_maker.order_manager import OrderManager, SimulatedTradingClient
@@ -199,21 +200,25 @@ class Fill:
 
 
 class RecordingPositionManager(PositionManager):
-    """PositionManager that logs every fill and charges an optional per-share fee."""
+    """PositionManager that logs every fill and takes trading costs out of realized P&L."""
 
-    def __init__(self, clock, fee_per_share: float = 0.0):
+    def __init__(self, clock):
         super().__init__({"provider": "alpaca", "debug": True})
         self._clock = clock
-        self.fee_per_share = fee_per_share
+        self._uncharged = 0.0
         self.fills: List[Fill] = []
         self.total_fees = 0.0
 
     def update_position(self, symbol: str, quantity: int, price: float):
         super().update_position(symbol, quantity, price)
-        fee = abs(quantity) * self.fee_per_share
-        self.realized_pnl -= fee
-        self.total_fees += fee
+        fee, self._uncharged = self._uncharged, 0.0
         self.fills.append(Fill(self._clock(), symbol, quantity, price, fee))
+
+    def charge(self, cost: float):
+        """Take a fill's cost out of P&L; it is listed with the next fill recorded."""
+        self.realized_pnl -= cost
+        self.total_fees += cost
+        self._uncharged += cost
 
 
 @dataclass
@@ -350,7 +355,7 @@ class ReplaySession:
 
         self.clock = ReplayClock(start_time)
         self.start_time = start_time
-        self.position_manager = RecordingPositionManager(self.clock, fee_per_share)
+        self.position_manager = RecordingPositionManager(self.clock)
         # debug=True only selects the simulated data source, which is never
         # started: quotes are pushed in by feed() instead.
         self.market_data = MarketDataService({}, symbols, debug=True, clock=self.clock)
@@ -362,6 +367,8 @@ class ReplaySession:
         self.view_quote_count = 0
         self.broker = SimulatedTradingClient(market_data=self.book, fill_delay=fill_delay,
                                              clock=self.clock)
+        self.broker.cost_model = CostModel(config_manager.config.get("costs"), fee_per_share)
+        self.broker.on_cost = self.position_manager.charge
         self.order_manager = OrderManager({}, self.position_manager, client=self.broker, clock=self.clock)
         self.risk_manager = RiskManager(config_manager, self.position_manager, clock=self.clock)
         self.strategy = MarketMakingStrategy(config_manager, self.market_data, self.position_manager,

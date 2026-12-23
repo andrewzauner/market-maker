@@ -185,6 +185,9 @@ class SimulatedTradingClient(TradingClientInterface):
         # Orders that can still fill, by symbol; finished ones stay in
         # self.orders for lookups but are no longer matched.
         self._live: Dict[str, Dict[str, SimulatedOrder]] = {}
+        # Called with the dollars charged for each fill, if a cost model is set.
+        self.cost_model = None
+        self.on_cost = None
         # Every fill as it happens: (time, symbol, side, qty, price). The
         # backtester reads it to measure markouts.
         self.fill_log: List[tuple] = []
@@ -253,7 +256,7 @@ class SimulatedTradingClient(TradingClientInterface):
                 continue
             fill_qty = min(order.qty - order.filled_qty, int(available))
             if fill_qty > 0:
-                self._fill(order, fill_qty, limit, f"trade {size:g} @ ${price:.2f}")
+                self._fill(order, fill_qty, limit, f"trade {size:g} @ ${price:.2f}", passive=True)
 
     def _touch_size(self, order: SimulatedOrder) -> float:
         """Displayed size at the order's price in the last quote it saw (0 if it improves on it)."""
@@ -312,10 +315,13 @@ class SimulatedTradingClient(TradingClientInterface):
             return
         fill_price = market_price if aggressive else order.limit_price
         self._fill(order, fill_qty, fill_price,
-                   f"{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}")
+                   f"{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}", passive=not aggressive)
 
-    def _fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float, reason: str) -> None:
+    def _fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float, reason: str,
+              passive: bool = True) -> None:
         prior_notional = order.filled_qty * (order.filled_avg_price or 0.0)
+        if self.cost_model is not None:
+            self.on_cost(self.cost_model.charge(order.filled_qty, prior_notional, fill_qty, fill_price, passive))
         order.filled_qty += fill_qty
         order.filled_avg_price = (prior_notional + fill_qty * fill_price) / order.filled_qty
         order.status = "filled" if order.filled_qty >= order.qty else "partially_filled"

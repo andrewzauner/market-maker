@@ -931,12 +931,15 @@ RISK_KEYS = {"max_position_size", "max_position_per_symbol", "max_daily_loss", "
 
 
 ACCOUNT_KEYS = {"starting_bankroll"}
+COST_KEYS = {"commission_plan", "maker_rebate", "taker_fee"}
 
 
 def section_for_key(key: str) -> str:
     """Which config section a flat parameter name lives in."""
     if key in ACCOUNT_KEYS:
         return "account"
+    if key in COST_KEYS:
+        return "costs"
     return "risk_parameters" if key in RISK_KEYS else "market_making"
 
 

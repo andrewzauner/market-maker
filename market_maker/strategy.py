@@ -212,6 +212,12 @@ class MarketMakingStrategy:
             if current_position < 0:
                 buy_size = min(buy_size, -current_position)
         
+        # In a market too tight to pay for the risk, only work off what we hold.
+        min_spread = self.params(symbol).get("min_market_spread_bps") or 0
+        if (ask_price - bid_price) / (ask_price + bid_price) * 2 * 10000 < min_spread:
+            buy_size = min(buy_size, max(-current_position, 0))
+            sell_size = min(sell_size, max(current_position, 0))
+
         # Pass market_data_service to check_position_limits
         buy_allowed, adjusted_buy_size = self.risk_manager.check_position_limits(symbol, buy_price, buy_size, self.market_data_service)
         sell_allowed, adjusted_sell_size = self.risk_manager.check_position_limits(symbol, sell_price, -sell_size, self.market_data_service)
