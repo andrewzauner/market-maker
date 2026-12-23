@@ -109,6 +109,8 @@ class RiskManager:
         """
         if not self.trading_allowed:
             return False, 0
+        if not quantity:
+            return False, 0
         
         current_position = self.position_manager.get_position(symbol)
         new_position = current_position + quantity
@@ -135,10 +137,10 @@ class RiskManager:
         
         max_position = self.risk_params["max_position_size"]
         if total_with_new > max_position:
-            scale_factor = (max_position - total_position_value) / (quantity * price)
-            adjusted_qty = int(quantity * scale_factor)
-            if adjusted_qty == 0 and scale_factor > 0:
-                adjusted_qty = 1 if quantity > 0 else -1
+            room = max_position - total_position_value
+            adjusted_qty = max(int(room / price), 1) if room > 0 else 0
+            if quantity < 0:
+                adjusted_qty = -adjusted_qty
             if adjusted_qty == 0:
                 logger.warning(f"Trade rejected: Total position limit would be exceeded")
                 return False, 0

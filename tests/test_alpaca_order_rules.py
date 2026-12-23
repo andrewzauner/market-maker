@@ -192,3 +192,18 @@ async def test_tight_market_only_works_off_inventory():
     now[0] += 11
     await market.quote("AAPL", 99.9, 100.1)
     assert _resting(orders) == [("buy", 1)]
+
+
+async def test_opens_only_after_the_price_has_been_calm():
+    market, _, orders, _, now = _bot(calm_seconds=15)
+    await market.quote("AAPL", 99.5, 100.5)
+    assert _resting(orders) == []
+
+    now[0] += 16
+    await market.quote("AAPL", 99.5, 100.5)
+    assert _resting(orders) == [("buy", 2)]
+
+    # A move pulls the quote right away, without waiting for the next refresh.
+    now[0] += 1
+    await market.quote("AAPL", 99.2, 100.2)
+    assert _resting(orders) == []

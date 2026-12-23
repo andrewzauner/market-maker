@@ -107,3 +107,23 @@ def test_load_events_merges_quotes_and_trades_in_time_order(tmp_path):
     assert [(e.timestamp, type(e).__name__) for e in events] == [
         (1.0, "QuoteEvent"), (2.0, "TradeEvent"), (3.0, "QuoteEvent"), (3.0, "TradeEvent")]
     assert isinstance(events[1], TradeEvent)
+
+
+async def test_an_order_can_still_fill_until_its_cancel_arrives():
+    now = [0.0]
+    quote = {"bid": 100.0, "ask": 100.1, "bid_size": 0, "ask_size": 100}
+    client = SimulatedTradingClient(market_data=_StubMarketData({"AAPL": quote}), fill_delay=0.2, clock=lambda: now[0])
+    order = await client.submit_order({"symbol": "AAPL", "qty": 10, "side": "buy", "type": "limit",
+                                       "limit_price": 100.0, "time_in_force": "day"})
+    now[0] = 1.0
+    await client.on_quote("AAPL", dict(quote))
+    await client.cancel_order(order.id)
+    assert order.status == "pending_cancel"
+
+    now[0] = 1.1
+    await client.on_trade("AAPL", 99.99, 4)
+    assert (order.filled_qty, order.status) == (4, "pending_cancel")
+
+    now[0] = 1.3
+    await client.on_trade("AAPL", 99.99, 100)
+    assert (order.filled_qty, order.status) == (4, "canceled")
