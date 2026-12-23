@@ -49,8 +49,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from market_maker.config_manager import ConfigManager, deep_merge
-from market_maker.download_quotes import (CSV_FIELDS, _download, fetch_quotes, make_client,
-                                          quotes_to_rows, trades_path_for)
+from market_maker.download_quotes import (CSV_FIELDS, TRADE_FIELDS, _download, fetch_quotes, fetch_trades,
+                                          make_client, quotes_to_rows, trades_path_for, trades_to_rows)
 
 logger = logging.getLogger("MarketMaker")
 
@@ -221,6 +221,48 @@ def download_symbol(client, day: str, symbol: str, start: datetime, end: datetim
     return rows
 
 
+def download_batch(client, day: str, symbols: Sequence[str], start: datetime, end: datetime, directory: str,
+                   chunk: timedelta = timedelta(minutes=30)) -> int:
+    """Quotes and trades for several symbols at once, still one pair of files each.
+
+    Thinly traded symbols have far fewer rows than fit in one response, so
+    asking for many together takes a fraction of the requests, which is what
+    makes full trading days practical under Alpaca's rate limit.
+    """
+    partial = os.path.join(directory, "_partial")
+    os.makedirs(partial, exist_ok=True)
+    kinds = ((fetch_quotes, quotes_to_rows, CSV_FIELDS, lambda p: p),
+             (fetch_trades, trades_to_rows, TRADE_FIELDS, trades_path_for))
+    paths = {s: os.path.join(partial, f"{s}.csv") for s in symbols}
+    counts = dict.fromkeys(symbols, 0)
+    for _, _, fields, path_for in kinds:
+        for path in paths.values():
+            with open(path_for(path), "w", newline="") as f:
+                csv.DictWriter(f, fieldnames=fields).writeheader()
+    t = start
+    while t < end:
+        t2 = min(t + chunk, end)
+        for fetch, to_rows, fields, path_for in kinds:
+            by_symbol: Dict[str, list] = {}
+            for row in to_rows(fetch({}, list(symbols), t, t2, client=client)):
+                by_symbol.setdefault(row["symbol"], []).append(row)
+            for symbol, rows in by_symbol.items():
+                with open(path_for(paths[symbol]), "a", newline="") as f:
+                    csv.DictWriter(f, fieldnames=fields).writerows(rows)
+                if fetch is fetch_quotes:
+                    counts[symbol] += len(rows)
+        t = t2
+    for symbol, path in paths.items():
+        if counts[symbol]:
+            # Quotes last: that file is what marks a symbol-day as downloaded.
+            os.replace(trades_path_for(path), os.path.join(directory, f"{symbol}.trades.csv"))
+            os.replace(path, os.path.join(directory, f"{symbol}.csv"))
+        else:
+            os.remove(path)
+            os.remove(trades_path_for(path))
+    return sum(counts.values())
+
+
 _worker_client = None
 
 
@@ -231,7 +273,7 @@ def _init_download_worker(api_config: dict, per_minute: int):
 
 def _download_in_worker(fn_name: str, *args):
     fns = {"download_benchmark": download_benchmark, "download_symbol": download_symbol,
-           "download_view_symbol": download_view_symbol}
+           "download_view_symbol": download_view_symbol, "download_batch": download_batch}
     return fns[fn_name](_worker_client, *args)
 
 
@@ -250,11 +292,17 @@ def download_view_symbol(client, day: str, symbol: str, start: datetime, end: da
 
 def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[str],
                       start_et: str = "10:00", end_et: str = "10:30", root: str = ROOT,
-                      workers: int = 6, client=None, log=print, feed: str = "sip") -> Dict[str, int]:
+                      workers: int = 6, client=None, log=print, feed: str = "sip",
+                      batch: int = 1, benchmark: bool = True) -> Dict[str, int]:
     """Download every (day, symbol) not already on disk. Returns quote counts by "day/symbol".
 
     A symbol or day with no quotes (a holiday, a delisted ticker) is skipped
     and reported, not treated as an error.
+
+    batch: ask for this many symbols per request (SIP only). Good for thinly
+        traded symbols; counts are then keyed by "day/FIRST+n".
+    benchmark: also save SPY for the market-bias signal. For full days that
+        is most of the download, and without it the signal is simply off.
     """
     own_client = client is None
     client = client or rate_limit(make_client(api_config), per_minute=10)
@@ -267,8 +315,13 @@ def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[s
             continue
         os.makedirs(day_dir(root, day), exist_ok=True)
         bench = os.path.join(day_dir(root, day), BENCHMARK_FILE)
-        if feed == "sip" and not os.path.exists(bench):
+        if benchmark and feed == "sip" and not os.path.exists(bench):
             jobs.append((download_benchmark, day, BENCHMARK, start, end, bench))
+        if feed == "sip" and batch > 1:
+            missing = [s for s in symbols if not os.path.exists(quotes_path(root, day, s))]
+            for i in range(0, len(missing), batch):
+                jobs.append((download_batch, day, missing[i:i + batch], start, end, day_dir(root, day)))
+            continue
         for symbol in symbols:
             if feed == "sip":
                 path, fn = quotes_path(root, day, symbol), download_symbol
@@ -291,7 +344,8 @@ def download_universe(api_config: dict, symbols: Sequence[str], days: Sequence[s
         pool = ThreadPoolExecutor(max_workers=workers)
         submit = lambda fn, *args: pool.submit(fn, client, *args)
     with pool:
-        futures = {submit(fn, day, symbol, start, end, path): (day, symbol)
+        futures = {submit(fn, day, symbol, start, end, path):
+                   (day, symbol if isinstance(symbol, str) else f"{symbol[0]}+{len(symbol) - 1}")
                    for fn, day, symbol, start, end, path in jobs}
         for i, future in enumerate(as_completed(futures), start=1):
             day, symbol = futures[future]
@@ -962,12 +1016,15 @@ RISK_KEYS = {"max_position_size", "max_position_per_symbol", "max_daily_loss", "
 
 
 ACCOUNT_KEYS = {"starting_bankroll"}
+COST_KEYS = {"commission_plan", "maker_rebate", "taker_fee"}
 
 
 def section_for_key(key: str) -> str:
     """Which config section a flat parameter name lives in."""
     if key in ACCOUNT_KEYS:
         return "account"
+    if key in COST_KEYS:
+        return "costs"
     return "risk_parameters" if key in RISK_KEYS else "market_making"
 
 
@@ -1020,6 +1077,10 @@ def main(argv=None):
     d.add_argument("--symbols", nargs="+", default=DEFAULT_UNIVERSE)
     d.add_argument("--root", default=ROOT)
     d.add_argument("--workers", type=int, default=6, help="parallel download processes")
+    d.add_argument("--batch", type=int, default=1,
+                   help="symbols per request; 20-30 is much faster for thinly traded symbols")
+    d.add_argument("--no-benchmark", action="store_true",
+                   help="skip SPY (over full days it is most of the download); turns the market-bias signal off")
     d.add_argument("--feed", choices=("sip",) + VIEW_FEEDS, default="sip",
                    help="sip (default): quotes and trades to trade against; iex: just IEX quotes, "
                         "what a live bot on Alpaca's free plan sees (for backtest --view iex)")
@@ -1080,7 +1141,8 @@ def main(argv=None):
         print(f"Downloading {len(args.symbols)} symbols x {len(days)} days, "
               f"{args.window[0]}-{args.window[1]} New York time, into {args.root}")
         counts = download_universe(api, args.symbols, days, *args.window, root=args.root,
-                                   workers=args.workers, feed=args.feed)
+                                   workers=args.workers, feed=args.feed, batch=args.batch,
+                                   benchmark=not args.no_benchmark)
         got = sum(1 for n in counts.values() if n)
         print(f"Done: {got} new symbol-days, {sum(counts.values()):,} quotes.")
 

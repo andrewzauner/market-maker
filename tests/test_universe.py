@@ -322,3 +322,18 @@ def test_sweep_reports_markouts_by_day_and_walk_forward_can_choose_on_them():
 
     assert u.rolling_walk_forward(rows, combos, lookback=2)["pnl"] == -20  # a, both days
     assert u.rolling_walk_forward(rows, combos, lookback=2, choose_by="markout")["pnl"] == 12
+
+
+def test_batched_download_writes_the_same_files_without_a_benchmark(tmp_path):
+    window = (["2026-12-14"], "10:00", "10:02")
+    quiet = {"client": _FakeMarket(unknown={"GONE"}), "log": lambda *_: None}
+    single, batched = str(tmp_path / "single"), str(tmp_path / "batched")
+    u.download_universe({}, ["AAA", "BBB", "GONE"], *window, root=single, **quiet)
+    u.download_universe({}, ["AAA", "BBB", "GONE"], *window, root=batched, batch=3, benchmark=False, **quiet)
+
+    assert u.list_symbols(batched, "2026-12-14") == ["AAA", "BBB"]
+    assert not os.path.exists(os.path.join(batched, "2026-12-14", u.BENCHMARK_FILE))
+    for name in ("AAA.csv", "AAA.trades.csv", "BBB.csv", "BBB.trades.csv"):
+        with open(os.path.join(single, "2026-12-14", name)) as a, open(os.path.join(batched, "2026-12-14", name)) as b:
+            assert sorted(a) == sorted(b)
+    assert not os.path.exists(os.path.join(batched, "2026-12-14", "_partial"))

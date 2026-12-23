@@ -54,6 +54,22 @@ async def connect_live(api_config, client=None):
     return client, PositionManager(api_config, client=client.client)
 
 
+def apply_broker_rules(config_manager):
+    """Turn off strategy features the live broker would reject.
+
+    Alpaca refuses a short sale while a buy is open and any sell larger than
+    the position, so two-sided quoting from flat can't work there.
+    """
+    if config_manager.get_api_config()["provider"].lower() != "alpaca":
+        return
+    params = config_manager.config["market_making"]
+    sections = [params, *config_manager.config.get("symbol_overrides", {}).values()]
+    if any(s.get("allow_short") for s in sections):
+        logger.warning("Alpaca doesn't accept two-sided quotes from flat: buying first, selling only shares held")
+        for section in sections:
+            section["allow_short"] = False
+
+
 def risk_state_path(api_config):
     account = "paper" if api_config.get("paper_trading", True) else "live"
     return os.path.join("data", f"risk_state_{account}.json")
@@ -71,6 +87,7 @@ async def main():
         client, state_path = None, None
         position_manager = PositionManager({**api_config, "debug": True})
     else:
+        apply_broker_rules(config_manager)
         state_path = risk_state_path(api_config)
         client, position_manager = await connect_live({**api_config, "debug": False})
     market_data_service = MarketDataService(api_config, symbols, debug=debug)

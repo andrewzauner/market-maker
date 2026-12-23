@@ -10,6 +10,11 @@
     "account": {
         "starting_bankroll": 25000
     },
+    "costs": {
+        "commission_plan": "ibkr_tiered",
+        "maker_rebate": 0.0,
+        "taker_fee": 0.003
+    },
     "risk_parameters": {
         "max_position_size": 10000,
         "max_position_per_symbol": 5000,
@@ -20,7 +25,7 @@
     "market_making": {
         "spread_factor": 0,
         "order_size": 2,
-        "allow_short": false,
+        "allow_short": true,
         "order_refresh_seconds": 10,
         "min_spread_bps": 10,
         "market_bias_threshold": 0.005,

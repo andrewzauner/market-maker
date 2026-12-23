@@ -136,6 +136,8 @@ class SimulatedOrder:
         # priority), consumed by trade prints there. None = not yet known,
         # because the order has not been at the best price.
         self.queue_ahead: Optional[float] = None
+        # When a requested cancel takes effect; until then it can still fill.
+        self.cancel_at: Optional[float] = None
 
 
 class SimulatedTradingClient(TradingClientInterface):
@@ -173,8 +175,9 @@ class SimulatedTradingClient(TradingClientInterface):
     fills it outright. Fills from trades are at the limit price.
 
     ``fill_delay`` simulates order-entry latency: a number of seconds, or a
-    ``(min, max)`` range to draw from, before a new order can match. ``None``
-    makes orders live immediately, which keeps tests fast and deterministic.
+    ``(min, max)`` range to draw from, before a new order can match. A cancel
+    takes as long to arrive, and the order can still fill until it does.
+    ``None`` makes both immediate, which keeps tests fast and deterministic.
 
     Orders are kept after they finish (like a real broker) so their final fill
     state can still be looked up after a cancel.
@@ -185,6 +188,9 @@ class SimulatedTradingClient(TradingClientInterface):
         # Orders that can still fill, by symbol; finished ones stay in
         # self.orders for lookups but are no longer matched.
         self._live: Dict[str, Dict[str, SimulatedOrder]] = {}
+        # Called with the dollars charged for each fill, if a cost model is set.
+        self.cost_model = None
+        self.on_cost = None
         # Every fill as it happens: (time, symbol, side, qty, price). The
         # backtester reads it to measure markouts.
         self.fill_log: List[tuple] = []
@@ -235,6 +241,8 @@ class SimulatedTradingClient(TradingClientInterface):
             return
         now = self._now()
         for order in list(self._live.get(symbol, {}).values()):
+            if self._cancel_arrived(order):
+                continue
             if now < order.active_at or order.last_quote is None:
                 continue  # not on the book yet
             limit = order.limit_price
@@ -253,7 +261,7 @@ class SimulatedTradingClient(TradingClientInterface):
                 continue
             fill_qty = min(order.qty - order.filled_qty, int(available))
             if fill_qty > 0:
-                self._fill(order, fill_qty, limit, f"trade {size:g} @ ${price:.2f}")
+                self._fill(order, fill_qty, limit, f"trade {size:g} @ ${price:.2f}", passive=True)
 
     def _touch_size(self, order: SimulatedOrder) -> float:
         """Displayed size at the order's price in the last quote it saw (0 if it improves on it)."""
@@ -286,7 +294,7 @@ class SimulatedTradingClient(TradingClientInterface):
             order.queue_ahead = 0  # we would be the best price on our own
 
     def _match(self, order: SimulatedOrder, quote: Optional[dict], aggressive: bool = False) -> None:
-        if not quote or _status_str(order.status) in TERMINAL_STATUSES:
+        if self._cancel_arrived(order) or not quote or _status_str(order.status) in TERMINAL_STATUSES:
             return
         if self._now() < order.active_at or quote is order.last_quote:
             return
@@ -312,13 +320,19 @@ class SimulatedTradingClient(TradingClientInterface):
             return
         fill_price = market_price if aggressive else order.limit_price
         self._fill(order, fill_qty, fill_price,
-                   f"{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}")
+                   f"{side_name} ${market_price:.2f} crossed limit ${order.limit_price:.2f}", passive=not aggressive)
 
-    def _fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float, reason: str) -> None:
+    def _fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float, reason: str,
+              passive: bool = True) -> None:
         prior_notional = order.filled_qty * (order.filled_avg_price or 0.0)
+        if self.cost_model is not None:
+            self.on_cost(self.cost_model.charge(order.filled_qty, prior_notional, fill_qty, fill_price, passive))
         order.filled_qty += fill_qty
         order.filled_avg_price = (prior_notional + fill_qty * fill_price) / order.filled_qty
-        order.status = "filled" if order.filled_qty >= order.qty else "partially_filled"
+        if order.filled_qty >= order.qty:
+            order.status = "filled"
+        elif order.cancel_at is None:
+            order.status = "partially_filled"
         self.fill_log.append((self._now(), order.symbol, order.side, fill_qty, fill_price))
         if order.status == "filled":
             self._retire(order)
@@ -332,9 +346,19 @@ class SimulatedTradingClient(TradingClientInterface):
 
     async def cancel_order(self, order_id):
         order = self.orders.get(order_id)
-        if order and _status_str(order.status) not in TERMINAL_STATUSES:
+        if order and order.cancel_at is None and _status_str(order.status) not in TERMINAL_STATUSES:
+            order.cancel_at = self._now() + self._delay()
+            order.status = "pending_cancel"
+            self._cancel_arrived(order)
+
+    def _cancel_arrived(self, order: SimulatedOrder) -> bool:
+        """Finish `order` if its cancel has reached the exchange; returns whether it has."""
+        if order.cancel_at is None or self._now() < order.cancel_at:
+            return False
+        if _status_str(order.status) not in TERMINAL_STATUSES:
             order.status = "canceled"
             self._retire(order)
+        return True
 
     async def get_order(self, order_id):
         order = self.orders.get(order_id)

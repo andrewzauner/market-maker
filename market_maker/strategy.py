@@ -41,6 +41,8 @@ class MarketMakingStrategy:
         self.last_quoted_mid = {}
         # Position each symbol was last quoted with, to requote after a fill.
         self._quoted_position = {}
+        # Per symbol: [mid it has been calm around, since when], for calm_seconds.
+        self._calm = {}
         # Per-symbol volatility estimate: [last sample time, last sample mid,
         # EWMA of squared log return per second].
         self._vol = {}
@@ -55,6 +57,7 @@ class MarketMakingStrategy:
         if symbol not in self.symbols:
             return
         self._update_volatility(symbol, data)
+        unsettled = self._update_calm(symbol, data)
         if not getattr(self.risk_manager, "trading_allowed", True):
             return  # halted by a risk limit; don't requote
         
@@ -62,11 +65,36 @@ class MarketMakingStrategy:
         refresh_seconds = self.params(symbol)["order_refresh_seconds"]
 
         due = current_time - self.last_order_refresh.get(symbol, 0) > refresh_seconds * 1000
-        if due or self._market_moved(symbol) or self._position_changed(symbol):
+        if due or self._market_moved(symbol) or self._position_changed(symbol) or unsettled:
             # Set first, so a refresh that fails waits its turn instead of
             # retrying on every quote.
             self.last_order_refresh[symbol] = current_time
             await self.refresh_orders(symbol)
+
+    def _update_calm(self, symbol: str, data: dict) -> bool:
+        """Track how long the mid has stayed put; returns whether a move just ended a calm spell.
+
+        A move is a quarter of the current spread away from where the calm
+        began, so ordinary flicker in a wide market doesn't count.
+        """
+        needed = self.params(symbol).get("calm_seconds") or 0
+        bid, ask = (data or {}).get("bid"), (data or {}).get("ask")
+        if not needed or not bid or not ask:
+            return False
+        now, mid = self._now(), (bid + ask) / 2
+        state = self._calm.get(symbol)
+        if state is not None and abs(mid - state[0]) <= (ask - bid) / 4:
+            return False
+        self._calm[symbol] = [mid, now]
+        return state is not None and now - state[1] >= needed
+
+    def is_calm(self, symbol: str) -> bool:
+        """Whether the mid has stayed put for calm_seconds (always true when that is off)."""
+        needed = self.params(symbol).get("calm_seconds") or 0
+        if not needed:
+            return True
+        state = self._calm.get(symbol)
+        return state is not None and self._now() - state[1] >= needed
 
     def _position_changed(self, symbol: str) -> bool:
         """Whether a fill since the last quote calls for a new one right away.
@@ -212,6 +240,13 @@ class MarketMakingStrategy:
             if current_position < 0:
                 buy_size = min(buy_size, -current_position)
         
+        # In a market too tight to pay for the risk, or one that just moved,
+        # only work off what we hold.
+        min_spread = self.params(symbol).get("min_market_spread_bps") or 0
+        if (ask_price - bid_price) / (ask_price + bid_price) * 2 * 10000 < min_spread or not self.is_calm(symbol):
+            buy_size = min(buy_size, max(-current_position, 0))
+            sell_size = min(sell_size, max(current_position, 0))
+
         # Pass market_data_service to check_position_limits
         buy_allowed, adjusted_buy_size = self.risk_manager.check_position_limits(symbol, buy_price, buy_size, self.market_data_service)
         sell_allowed, adjusted_sell_size = self.risk_manager.check_position_limits(symbol, sell_price, -sell_size, self.market_data_service)

@@ -42,6 +42,15 @@ class ConfigManager:
             # orders. Live trading uses your Alpaca account's real equity.
             "starting_bankroll": 25000
         },
+        "costs": {
+            # What backtests charge for each fill: "none", "ibkr_tiered" or
+            # "ibkr_fixed" (see costs.py). Live trading ignores this section.
+            "commission_plan": "none",
+            # Dollars per share the exchange pays for adding liquidity and
+            # charges for taking it; only the tiered plan passes these on.
+            "maker_rebate": 0.0,
+            "taker_fee": 0.003
+        },
         "risk_parameters": {
             # Dollar limits. Per-symbol must exceed one share's price or every
             # order is rejected.
@@ -54,13 +63,19 @@ class ConfigManager:
         "market_making": {
             "spread_factor": 0.1,
             "order_size": 1,
-            # Off: buy first and sell only shares already held, which is all
-            # Alpaca allows (it rejects a short sale while a buy is open, and
-            # any sell larger than the position). On quotes both sides always;
-            # only useful for simulating a broker without those rules.
-            "allow_short": False,
+            # Quote both sides whatever the position, selling short when flat.
+            # Off: buy first and sell only shares already held. Forced off when
+            # trading live on Alpaca, which rejects orders that need this.
+            "allow_short": True,
             "order_refresh_seconds": 30,
             "min_spread_bps": 5,
+            # Open positions only while the market's own bid-ask spread is at
+            # least this wide; below it, just work off inventory (0 = off).
+            "min_market_spread_bps": 0,
+            # Open positions only after the mid has stayed put this long (a
+            # quarter-spread move restarts the wait); quotes placed right
+            # after a move are the ones that get picked off (0 = off).
+            "calm_seconds": 0,
             "market_bias_threshold": 0.005,
             "max_bias_adjustment": 0.2,
             # Shift both quotes against inventory by this many bps of price per
