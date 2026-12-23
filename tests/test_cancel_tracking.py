@@ -61,7 +61,7 @@ def setup():
 
 
 def _strategy(manager):
-    """Just enough strategy to exercise _replace_side."""
+    """Just enough strategy to exercise _replace_quotes."""
     strategy = MarketMakingStrategy.__new__(MarketMakingStrategy)
     strategy.order_manager = manager
     return strategy
@@ -122,7 +122,7 @@ async def test_requote_goes_ahead_once_cancel_is_accepted(setup):
     manager, broker, _ = setup
     await manager.place_limit_order("AAPL", "buy", 10, 100.0)
 
-    await _strategy(manager)._replace_side("AAPL", "buy", 10, 99.0)
+    await _strategy(manager)._replace_quotes("AAPL", buy=(10, 99.0))
 
     assert [(o.status, o.limit_price) for o in broker.orders.values()] == [
         ("pending_cancel", 100.0), ("new", 99.0)]
@@ -134,7 +134,7 @@ async def test_requote_does_not_stack_orders_when_cancels_fail(setup):
     broker.cancel_error = ConnectionError("network down")
 
     for price in (99.0, 98.0, 97.0):
-        await _strategy(manager)._replace_side("AAPL", "buy", 10, price)
+        await _strategy(manager)._replace_quotes("AAPL", buy=(10, price))
 
     assert len(broker.orders) == 1
 
@@ -144,7 +144,7 @@ async def test_requote_does_not_stack_orders_behind_a_stuck_cancel(setup):
     await manager.place_limit_order("AAPL", "buy", 10, 100.0)
 
     for price in (99.0, 98.0, 97.0):
-        await _strategy(manager)._replace_side("AAPL", "buy", 10, price)
+        await _strategy(manager)._replace_quotes("AAPL", buy=(10, price))
 
     assert len(broker.orders) == 2
 
@@ -155,7 +155,7 @@ async def test_requote_does_not_reuse_an_order_being_cancelled(setup):
     await manager.cancel_order(order["id"])
     broker.finish(order["id"])
 
-    await _strategy(manager)._replace_side("AAPL", "buy", 10, 100.0)
+    await _strategy(manager)._replace_quotes("AAPL", buy=(10, 100.0))
 
     assert [o.status for o in broker.orders.values()] == ["canceled", "new"]
 

@@ -25,6 +25,7 @@ def config(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({
         "market_making": {
+            "allow_short": True,
             "spread_factor": 0.2,
             "order_size": 2,
             "order_refresh_seconds": 1,
@@ -318,7 +319,7 @@ async def test_strategy_can_decide_from_a_view_feed_while_fills_use_the_market()
     from market_maker.backtest import ViewQuoteEvent
 
     config = ConfigManager.from_dict({
-        "market_making": {"spread_factor": 0.0, "min_spread_bps": 0, "order_size": 1,
+        "market_making": {"allow_short": True, "spread_factor": 0.0, "min_spread_bps": 0, "order_size": 1,
                           "order_refresh_seconds": 1000},
         "risk_parameters": {"max_position_per_symbol": 1000, "max_inventory_skew": 1},
     })

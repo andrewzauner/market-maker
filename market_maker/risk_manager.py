@@ -37,6 +37,9 @@ class RiskManager:
         
         current_position = self.position_manager.get_position(symbol)
         new_position = current_position + quantity
+        if current_position * quantity < 0 and abs(quantity) <= abs(current_position):
+            # Purely reduces a position, so no size limit may block it.
+            return True, quantity
         position_value = abs(new_position * price)
         
         max_per_symbol = self.risk_params["max_position_per_symbol"]
@@ -67,6 +70,11 @@ class RiskManager:
             logger.warning(f"Trade adjusted: Total position limit would be exceeded. Adjusted from {quantity} to {adjusted_qty}")
             return True, adjusted_qty
         
+        if not self.config_manager.get_market_making_params().get("allow_short"):
+            # A long-only book is always 100% net long, so a long/short balance
+            # limit would block every buy after the first.
+            return True, quantity
+
         current_bias = self.position_manager.get_exposure_bias()
         bias_adjustment = self.market_bias_adjustment
         max_skew = self.risk_params["max_inventory_skew"]

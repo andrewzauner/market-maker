@@ -1,6 +1,6 @@
 # market-maker
 
-An asyncio-based market making bot for US equities, built on the [Alpaca](https://alpaca.markets/) paper/live trading API. It streams quotes, posts symmetric two-sided limit orders around the mid price, skews order sizes to manage inventory risk, and enforces daily P&L and position limits.
+An asyncio-based market making bot for US equities, built on the [Alpaca](https://alpaca.markets/) paper/live trading API. It streams quotes, posts limit orders around the mid price (selling only shares it holds, as Alpaca requires), skews order sizes to manage inventory risk, and enforces daily P&L and position limits.
 
 This is a personal research/learning project, not a production trading system. Read [Limitations](#limitations--roadmap) before pointing it at real money.
 
@@ -24,6 +24,8 @@ On each quote refresh, the strategy:
 5. Leaves an order alone if it already rests at the new price and size, so it keeps its place in the queue. Otherwise it cancels the old order (applying any shares that filled before the cancel) and places the new one as a `day` limit order.
 
 A symbol is requoted every `order_refresh_seconds`, or straight away when its mid moves `requote_threshold_bps` from where it was last quoted.
+
+**Alpaca's order rules.** Tested on a paper account in December 2026, Alpaca rejects a short sale while a buy is open (and the reverse), any sell larger than the position, and an order priced to trade against your own resting one. So a two-sided quote from flat isn't possible. The bot bids first, offers what it holds as soon as a fill shows up, and cancels old orders on both sides before placing new ones. An existing short position is only bought back. `allow_short` turns this off for simulations.
 
 Fills are applied to `PositionManager` incrementally, so partially filled orders are counted exactly once. If a daily P&L limit halts trading, every resting order is cancelled and the strategy stops requoting until the next day's reset. Stopping the bot with Ctrl+C also cancels every order it placed, retrying for up to 15 seconds until the broker confirms, and logs any order that may still be live.
 
@@ -176,6 +178,15 @@ Scaling the spread to each symbol's volatility removes most of the loss across e
 
 `config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum), with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
+**These tables, and the IEX one below, were made with two-sided quoting, before the bot followed [Alpaca's order rules](#how-it-works).** Rerunning the `config.example.json` settings over the same 5 days shows what the rules cost:
+
+| Quoting | P&L | Per share | Shares traded | Max drawdown | t |
+|---|---|---|---|---|---|
+| Both sides always (`allow_short` on) | +$50 | +0.18c | 28,329 | $201 | 1.4 |
+| Alpaca's rules (default) | +$29 | +0.13c | 21,998 | $390 | 0.1 |
+
+Neither total can be told apart from zero.
+
 Two other ideas were tested on these 5 days and dropped, because both lost money:
 
 - **Leaning quotes with the last few seconds' move** (momentum). Mild settings were noise. A weight of 2 lost $618 on the test days (t = -5.3), because leaning toward the move puts the aggressive quote where the price is running.
@@ -233,9 +244,10 @@ pytest
 | `risk_parameters` | `max_position_size` | Max total absolute position value across all symbols. |
 | | `max_position_per_symbol` | Max absolute position value per symbol. |
 | | `max_daily_loss` / `max_daily_profit` | Trading halts for the rest of the day once that day's P&L (measured from the first check after the daily reset) crosses either bound. |
-| | `max_inventory_skew` | Max allowed (long − short) / (long + short) exposure ratio. |
+| | `max_inventory_skew` | Max allowed (long − short) / (long + short) exposure ratio. Only used with `allow_short`. |
 | `market_making` | `spread_factor` | Fraction of the observed bid/ask spread to capture (0–1); lower = tighter quotes. |
 | | `order_size` | Base order size before inventory/bias skewing. |
+| | `allow_short` | Quote both sides whatever the position (default false). Alpaca rejects this, so use it only in simulations. |
 | | `order_refresh_seconds` | Minimum time between requoting a symbol. |
 | | `min_spread_bps` | Floor on the quoted half-spread, in basis points of mid price. |
 | | `inventory_skew_bps` | Shift both quotes against inventory by this many bps of price per `order_size` shares held: long quotes lower, short quotes higher (default 0 = off). |
