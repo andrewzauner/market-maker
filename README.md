@@ -190,14 +190,20 @@ What 74 symbols over 44 trading days (Oct 19 - Dec 18, 2026) showed, deciding fr
 
 `config.example.json` uses $1,000 orders, `vol_spread_factor` 3 and a 10 bps minimum, with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
-**These tables, and the IEX one below, were made with two-sided quoting, before the bot followed [Alpaca's order rules](#how-it-works).** Rerunning the `config.example.json` settings over the same 5 days shows what the rules cost:
+**The table above was made with two-sided quoting (`allow_short` on), before the bot followed [Alpaca's order rules](#how-it-works).** Under those rules (the default) the bot can only hold long positions. The same 44 days then look like this, with t in brackets:
 
-| Quoting | P&L | Per share | Shares traded | Max drawdown | t |
+| `vol_spread_factor` | `min_spread_bps` | P&L, IEX quotes (live free plan) | 30s mark, IEX | P&L, SIP quotes | 30s mark, SIP |
 |---|---|---|---|---|---|
-| Both sides always (`allow_short` on) | +$50 | +0.18c | 28,329 | $201 | 1.4 |
-| Alpaca's rules (default) | +$29 | +0.13c | 21,998 | $390 | 0.1 |
+| 3 | 10 (`config.example.json`) | -$1,600 (-1.7) | -$365 (-3.3) | -$3,816 (-2.5) | -$1,220 (-6.7) |
+| 3 | 20 | -$1,154 (-1.6) | -$290 (-3.2) | -$2,210 (-2.2) | -$698 (-5.2) |
+| 5 | 10 | -$820 (-1.1) | -$128 (-1.5) | -$1,651 (-1.7) | -$177 (-1.5) |
+| 5 | 20 | -$485 (-0.9) | -$117 (-2.1) | -$862 (-1.6) | -$93 (-1.3) |
+| 8 | 10 | -$760 (-1.1) | -$60 (-0.8) | -$1,445 (-1.6) | -$133 (-1.3) |
+| 8 | 20 | -$456 (-1.0) | -$50 (-1.1) | -$733 (-1.6) | -$78 (-1.2) |
 
-Neither total can be told apart from zero.
+- **Every setting lost money on both feeds**, by P&L and by 30s mark.
+- **Long-only quoting is also a bet on the market.** SPY fell 0.12% on average in these 30-minute windows. In a regression of the `config.example.json` settings' daily P&L on SPY's move, SPY explains about two thirds of the daily variation. The falling market accounts for about $1,560 of the $1,600 lost on IEX, and $2,630 of the $3,816 lost on SIP. With two-sided quoting, SPY explained almost nothing. In a rising market the same exposure would look like profit.
+- All of these runs assume a cancelled order disappears instantly, which flatters them.
 
 Two other ideas were tested on Dec 14-18 only and dropped, because both lost money (the t-statistics here count symbol-days, so they are somewhat overstated):
 
@@ -210,7 +216,7 @@ Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange
 
 `download --feed iex` saves each symbol's IEX quotes next to its SIP file (`AAPL.iex.csv`). `backtest --view iex` and `sweep --view iex` then replay both. The strategy sees only the IEX quotes, as it would live, while fills, markouts and marks use the SIP quotes and trades. This covers two effects: IEX's book can put the "passive" quote somewhere that is really marketable, and it can be stale, so the bot requotes late.
 
-Over Dec 14-18 (74 symbols, `vol_spread_factor` 3, 10 bps minimum), deciding from IEX made fills worse:
+Over Dec 14-18 (74 symbols, `vol_spread_factor` 3, 10 bps minimum, two-sided quoting), deciding from IEX made fills worse at first:
 
 | Strategy decides from | `spread_factor` | Markout at fill | 1s | 30s |
 |---|---|---|---|---|
@@ -220,6 +226,8 @@ Over Dec 14-18 (74 symbols, `vol_spread_factor` 3, 10 bps minimum), deciding fro
 | IEX | 0 | +0.33c | -0.35c | -0.46c |
 
 With `spread_factor` 0.2 the bot quotes 10% inside IEX's spread. IEX's spread is often wider than the real one, so that quote often lands at or through the real best price, and fills there lose money. With `spread_factor` 0 the bot never quotes inside IEX's book. That recovers about half a cent a share and costs nothing when deciding from SIP, where the volatility spread already keeps quotes outside the real spread. `config.example.json` uses 0. Total P&L over these days doesn't separate the two (t about 1 either way), because inventory held past 30 seconds swings it by more than the difference.
+
+Over all 44 days with `spread_factor` 0, IEX fills were worse at the trade (+0.39c against +1.10c for SIP) but better 30 seconds later (-0.39c against -0.63c). The free feed isn't what stops the bot making money.
 
 ### Run a richer standalone backtest
 
