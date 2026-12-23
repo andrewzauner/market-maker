@@ -251,6 +251,39 @@ The bot was then replayed on those 60 stocks over 8 full days (Oct 20 to Nov 18,
 
 No setting made money, so 8 more downloaded days (Nov 23 to Dec 18) were left unused, to check a future idea on. The data is in `data/universe_thin` and `data/universe_thin_day`.
 
+### Slower rules: holding for weeks
+
+`market_maker/daily.py` tests rules that pick stocks at one day's close, trade at the next open and hold for weeks. It is for research only and places no orders.
+
+```bash
+# Daily prices since 2016, companies that were later bought or went bust included (about 30 minutes, 100 MB in data/daily/).
+python -m market_maker.daily download
+
+# 6-month momentum: the 20 best of the 500 most-traded stocks, reviewed monthly, against SPY. --rule random is the control.
+python -m market_maker.daily backtest --start 2017-01-01 --end 2021-12-31
+```
+
+**Delisted companies matter.** Alpaca's asset list leaves out many of them (Twitter, Activision, Silicon Valley Bank), but still serves their prices, so the download asks for every possible ticker of up to four letters. Tickers reused by another company are split, and companies that changed ticker are counted once.
+
+**No rule tested so far has a proven edge.** Rules were chosen on 2017-2021 and checked once on 2022 to Dec 22, 2026, with $10,000 and `ibkr_tiered` fees. Slippage is assumed: 0.02% for ETFs, 0.05% for stocks. "Sharpe" is return above T-bills for the risk taken:
+
+| Rule | Yearly 2017-2021 | Yearly 2022-2026 | Worst drop 2022-2026 | Sharpe 2022-2026 |
+|---|---|---|---|---|
+| Hold SPY | 18.3% | 10.5% | -24% | 0.44 |
+| 6-month momentum, 20 stocks | 30.8% | 21.3% | -45% | 0.57 |
+| Last week's losers among the top fifth by momentum, 20 stocks | 26.1% | 17.1% | -37% | 0.51 |
+| 20 random stocks | 12.4% | 5.8% | -28% | 0.19 |
+| Trend following across 8 asset classes | 7.2% | 5.8% | -7% | 0.29 |
+| Buying dips in SPY, QQQ, IWM and MDY | 10.1% | 0.7% | -13% | -0.32 |
+
+Momentum beat SPY in both periods, but it doesn't hold up under closer checks over 2017-2026:
+
+- **It took more risk to get there.** Its Sharpe was 0.67, against 0.70 for SPY and 0.80 for QQQ, with a worst drop of 54%. Its return beyond the market's isn't statistically significant (t = 1.0).
+- **It depends on a few months.** January 2021 alone made 81%. Without its best 6 months against SPY, it did slightly worse than SPY.
+- **It depends on the universe.** Choosing from the 200, 300 or 1,000 most-traded stocks instead of 500 cuts the yearly return from 25% to 14-18%, with a lower Sharpe than SPY each time.
+
+Weekly versions of buying recent losers paid 8-11% a year in costs. Skipping stocks when SPY was below its 200-day average lowered returns for almost every rule. Both periods have now been used, so a new rule needs new data to be checked on.
+
 ### Live data: IEX vs SIP
 
 Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange whose book is often wider than the consolidated (SIP) quote and sometimes stale against it. Every backtest above decides from SIP quotes, which a free-plan bot never sees. The live feed is set by `api.data_feed` (`"iex"` by default, `"sip"` with a paid data plan).
