@@ -194,3 +194,18 @@ def test_daily_loss_limit_is_measured_from_start_of_day():
     assert risk_manager.update_pnl_limits(_StubMarketData({})) is True
     position_manager.realized_pnl = -1101.0
     assert risk_manager.update_pnl_limits(_StubMarketData({})) is False
+
+
+@pytest.mark.parametrize("quantity, expected", [(5, (False, 0)), (-5, (False, 0)), (0, (False, 0))])
+def test_nothing_opens_once_the_total_limit_is_passed(quantity, expected):
+    risk_manager, positions = make_risk_manager(risk_params={"max_position_size": 1000})
+    positions.update_position("MSFT", 12, 100.0)
+
+    assert risk_manager.check_position_limits("AAPL", 100.0, quantity, _StubMarketData({"MSFT": 100.0})) == expected
+
+
+def test_a_short_sale_is_cut_to_the_room_left():
+    risk_manager, positions = make_risk_manager(risk_params={"max_position_size": 1000})
+    positions.update_position("MSFT", 7, 100.0)
+
+    assert risk_manager.check_position_limits("AAPL", 100.0, -5, _StubMarketData({"MSFT": 100.0})) == (True, -3)

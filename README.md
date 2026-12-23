@@ -164,6 +164,8 @@ python -m market_maker.universe backtest --view iex --set vol_spread_factor=3 --
 
 Sweeps print a **t-statistic** for each setting's test-period P&L: the total in standard errors of symbol-day P&L away from zero. Below about 2, the result can't be told apart from luck. Symbols on the same day share the market's moves, so even that understates the noise a little. `--lookback N` adds a rolling walk-forward. Each day it trades the setting that did best over the previous N days, then reports the total next to the best setting in hindsight, which no one could have chosen in advance.
 
+For thinly traded stocks, `download --batch 20` asks for 20 symbols per request, which makes full days practical, and `--no-benchmark` skips SPY.
+
 The download is about 1.6 GB and 19 million quotes for 74 symbols over 5 days, and takes about 30 minutes. It stays under Alpaca's free-plan limit of 200 requests a minute. Each symbol is replayed on its own with SPY (thinned to one quote a second) as the market-bias benchmark. For every symbol-day the results record what the market looked like: price, quoted spread in cents and bps, how often the spread was one cent, size at the best price, how many times a minute lit volume turned that queue over, and one-minute volatility. Next to that they record fills, P&L and markouts. The portfolio limits apply across symbols in live trading but per symbol here, so read the results as what each name contributes.
 
 What 74 symbols over Dec 14-18, 2026 showed (chosen on Dec 14-16, checked on Dec 17-18, $1,000 orders, 0.2 s latency):
@@ -178,7 +180,9 @@ Scaling the spread to each symbol's volatility removes most of the loss across e
 
 `config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum), with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
-Under Alpaca's order rules (`allow_short` off), the `config.example.json` settings made +$29 over the same 5 days instead of +$50, with a max drawdown of $390 instead of $201. Neither total can be told apart from zero.
+Under Alpaca's order rules (`allow_short` off), the `config.example.json` settings made +$29 over the same 5 days instead of +$50. Neither total can be told apart from zero.
+
+**These results assume cancels take effect instantly.** The simulator now makes a cancel take as long as a new order, so quotes can be hit while they are being pulled. That turns the +$50 into -$2, and every older table here and below (apart from the thin-stock ones) is too optimistic in the same way.
 
 Two other ideas were tested on these 5 days and dropped, because both lost money:
 
@@ -197,7 +201,31 @@ Two other ideas were tested on these 5 days and dropped, because both lost money
 
 **In heavily traded stocks, the best price has no edge to capture.** Across 44 days of exchange trades in the 74 symbols, the passive side of a trade at the best price earned about half a cent a share in 1-cent-spread stocks, lost it within a second, and stood at -0.3c after a minute, before fees. The figure was the same in three separate periods (25, 10 and 9 days), and no symbol was positive in all three. A gradient-boosted model of book imbalance, recent moves, order flow, queue size and spread found no group of trades that was profitable on days it hadn't seen.
 
-**Thin stocks with wide spreads look better, but the bot doesn't capture it.** In a random sample of 40 NYSE and NASDAQ stocks trading $2-60 million a day, passive fills while the spread was over 80 bps were +22 bps after a minute on four days, and +11 bps (t = 3.3) on four later days used once to check it. That is the average over every trade at the best price, and it ignores fees and the queue. Replaying the bot with `min_market_spread_bps` (80 or 120), 0.2 s latency and tiered fees lost money on both halves with nearly every setting. The only one that made money on the first half (+$20) lost $154 on the second. Its fills are still ahead after 30 seconds, but the positions lose more than that by the time they are closed. Leaning quotes against inventory (`inventory_skew_bps`) didn't fix it.
+**Thin stocks with wide spreads have an edge at entry, but the bot doesn't turn it into profit.** Trades at the best price were measured in two random samples of NYSE and NASDAQ stocks. In each case the passive side was ahead a minute later when the spread was over 80 bps:
+
+| Sample | Spread over 80 bps, after a minute |
+|---|---|
+| 40 stocks, 10:00-10:30, 4 days | +22 bps |
+| Same stocks, 4 later days used once as a check (t = 3.3) | +11 bps |
+| 60 other stocks, 9:45-15:55, 4 days | +7 to +21 bps, more for wider spreads |
+
+The edge is gone after 5 to 15 minutes. Below 40 bps the passive side lost money.
+
+The bot was then replayed on those 60 stocks over 8 full days (Oct 20 to Nov 18, 2026), with $1,500 orders, tiered fees, 0.2 s latency on orders and cancels, and leftover positions sold at the bid or ask. Each stock was replayed alone, so the total ignores a shared account's limit:
+
+| `min_market_spread_bps`, position limit per stock | P&L | Fees |
+|---|---|---|
+| 80, one order | -$4,274 (t = -6.8) | $2,096 |
+| 80, about three orders | -$6,169 (t = -3.9) | $2,563 |
+| 200, one order | -$352 (t = -0.9) | $406 |
+| 200, about three orders | -$105 (t = -0.1) | $485 |
+
+- **Entries are good, exits aren't.** Opening fills were 16 bps ahead after a minute, but offers that close a position wait too long. The edge fades first, and fees take about 5 bps of everything traded.
+- **Quoting exits closer to the mid made it worse**, on 3 full days: -$3,090 to -$4,199 instead of -$1,678. Those offers get picked off.
+- **Waiting for calm helps.** In the first sample, fills on orders under 2 seconds old were the worst, and `calm_seconds` 15 cut the loss before fees from $759 to $439. On 2 full days it cut the loss after fees from $1,595 to $1,188.
+- **Picking stocks by past results doesn't work.** P&L on even days didn't predict odd days (correlation -0.09).
+
+No setting made money, so 8 more downloaded days (Nov 23 to Dec 18) were left unused, to check a future idea on. The data is in `data/universe_thin` and `data/universe_thin_day`.
 
 ### Live data: IEX vs SIP
 
@@ -260,6 +288,7 @@ pytest
 | | `order_refresh_seconds` | Minimum time between requoting a symbol. |
 | | `min_spread_bps` | Floor on the quoted half-spread, in basis points of mid price. |
 | | `min_market_spread_bps` | Open positions only while the market's own bid-ask spread is at least this wide; otherwise just work off what is held (default 0 = off). |
+| | `calm_seconds` | Open positions only after the mid has stayed within a quarter of the spread for this long; a move pulls opening quotes at once (default 0 = off). |
 | | `inventory_skew_bps` | Shift both quotes against inventory by this many bps of price per `order_size` shares held: long quotes lower, short quotes higher (default 0 = off). |
 | | `requote_threshold_bps` | Requote a symbol as soon as its mid moves this many bps from where it was last quoted, instead of waiting for `order_refresh_seconds` (default 0 = off). |
 | | `microprice_weight` | How far the quote centre moves from the mid toward the size-weighted microprice, from 0 (mid) to 1 (full microprice) (default 0). |
@@ -276,4 +305,4 @@ pytest
 - `strategies/` is an empty placeholder package — there's currently only one strategy (`MarketMakingStrategy` in `market_maker/strategy.py`), not a pluggable strategy interface. Treat the folder as a marker for future work, not working code.
 - The quote-replay backtester has no market impact: the bot's own orders never move the recorded quotes or trades, and queue position is an estimate (see below), so treat its P&L as an estimate, not a forecast. Across 74 symbols and 5 days (see [Test across a universe of symbols](#test-across-a-universe-of-symbols)), quoting at or near the touch loses about 0.45c a share. Tight quotes capture 1.5–2c a share at the fill and give most or all of it back within a second. Volatility-scaled spreads bring that to about break-even, but no setting made money reliably out of sample. Alpaca doesn't pass on exchange maker rebates, and the bot joins the back of every queue.
 - Restarting the live bot the same day keeps that day's P&L and any daily-limit halt, saved in `data/risk_state_paper.json` or `data/risk_state_live.json` (delete the file to override a halt). Price moves while the bot is stopped don't count toward the daily limits. On startup the bot first cancels open orders left by an earlier run, recognized by their `mmbot-` client order ID; orders you placed yourself are left alone. Then it loads positions from Alpaca, and exits if either step fails. Don't run two copies on one account: starting the second cancels the first one's orders.
-- The simulated broker (`SimulatedTradingClient`) fills an order in two ways. (1) The quote crosses it: a buy fills when the ask drops to or below its limit, a sell when the bid reaches or exceeds it, up to the displayed size. A resting order fills at its limit; one that is marketable on arrival fills at the quote. (2) A trade print reaches it, when a trades file is replayed. An order that joins the best price waits behind the size already displayed there. That queue shrinks when the displayed size does (cancels) and when trades print at its price. Once the queue ahead is used up, further trades at that price fill the order. An order that improves on the best price fills on the first trade there. Trades off-exchange (FINRA TRF) or with non-book sale conditions (average price, derivatively priced, out of sequence and so on) are ignored. Large orders go through `partially_filled`. There is no hidden liquidity or market impact, and in `examples/simple_run.py` the prices are a synthetic random walk, so simulated P&L there is only a rough guide. The simulated broker learns quotes from the `market_data` passed to `OrderManager`; without it, simulated orders never fill.
+- The simulated broker (`SimulatedTradingClient`) fills an order in two ways. (1) The quote crosses it: a buy fills when the ask drops to or below its limit, a sell when the bid reaches or exceeds it, up to the displayed size. A resting order fills at its limit; one that is marketable on arrival fills at the quote. (2) A trade print reaches it, when a trades file is replayed. An order that joins the best price waits behind the size already displayed there. That queue shrinks when the displayed size does (cancels) and when trades print at its price. Once the queue ahead is used up, further trades at that price fill the order. An order that improves on the best price fills on the first trade there. Trades off-exchange (FINRA TRF) or with non-book sale conditions (average price, derivatively priced, out of sequence and so on) are ignored. Large orders go through `partially_filled`. A cancel takes as long to arrive as a new order, and the order can fill until then. There is no hidden liquidity or market impact, and in `examples/simple_run.py` the prices are a synthetic random walk, so simulated P&L there is only a rough guide. The simulated broker learns quotes from the `market_data` passed to `OrderManager`; without it, simulated orders never fill.

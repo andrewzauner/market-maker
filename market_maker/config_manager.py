@@ -72,6 +72,10 @@ class ConfigManager:
             # Open positions only while the market's own bid-ask spread is at
             # least this wide; below it, just work off inventory (0 = off).
             "min_market_spread_bps": 0,
+            # Open positions only after the mid has stayed put this long (a
+            # quarter-spread move restarts the wait); quotes placed right
+            # after a move are the ones that get picked off (0 = off).
+            "calm_seconds": 0,
             "market_bias_threshold": 0.005,
             "max_bias_adjustment": 0.2,
             # Shift both quotes against inventory by this many bps of price per
