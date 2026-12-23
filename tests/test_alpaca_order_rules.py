@@ -66,7 +66,8 @@ def bot():
 def _bot(**params):
     config = ConfigManager.from_dict({
         "symbols": ["AAPL", "MSFT"],
-        "market_making": {"order_size": 2, "order_refresh_seconds": 10, "min_spread_bps": 5, **params},
+        "market_making": {"order_size": 2, "order_refresh_seconds": 10, "min_spread_bps": 5,
+                          "allow_short": False, **params},
     })
     now = [1000.0]
     market = _Market()
@@ -176,3 +177,18 @@ async def test_holding_one_symbol_does_not_block_buying_another(bot):
     positions.update_position("AAPL", 2, 100.0)
     await market.quote("MSFT", 199.9, 200.1)
     assert _resting(orders, "MSFT") == [("buy", 2)]
+
+
+async def test_tight_market_only_works_off_inventory():
+    market, _, orders, positions, now = _bot(min_market_spread_bps=50)
+    await market.quote("AAPL", 99.9, 100.1)  # 20 bps
+    assert _resting(orders) == []
+
+    now[0] += 11
+    await market.quote("AAPL", 99.5, 100.5)  # 100 bps
+    assert _resting(orders) == [("buy", 2)]
+
+    positions.update_position("AAPL", -1, 100.0)
+    now[0] += 11
+    await market.quote("AAPL", 99.9, 100.1)
+    assert _resting(orders) == [("buy", 1)]

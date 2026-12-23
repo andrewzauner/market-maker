@@ -67,6 +67,9 @@ PARAMS = [
      "Also requote as soon as the mid moves this far. 0 = off."),
     ("min_spread_bps", "Pricing", "Minimum distance from mid", "bps", 0.5,
      "Never quote closer to the mid than this (1 bp = 0.01%)."),
+    ("min_market_spread_bps", "Pricing", "Only quote spreads over", "bps", 10,
+     "Open positions only while the market's own bid-ask spread is at least this wide; "
+     "otherwise just work off what is held. 0 = off."),
     ("vol_spread_factor", "Pricing", "Volatility cushion", "x", 0.25,
      "Keep quotes at least this many times the typical 10-second price move from the mid, "
      "so they widen when the price moves fast. 0 = off."),
