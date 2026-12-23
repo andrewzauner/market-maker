@@ -15,6 +15,7 @@ DEFAULT_RISK_PARAMS = {
 }
 
 DEFAULT_MM_PARAMS = {
+    "allow_short": True,
     "market_bias_threshold": 0.005,
     "max_bias_adjustment": 0.2,
 }

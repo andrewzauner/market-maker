@@ -39,6 +39,8 @@ class MarketMakingStrategy:
         self.last_order_refresh = {symbol: 0 for symbol in self.symbols}
         # Mid price each symbol was last quoted around, for requote_threshold_bps.
         self.last_quoted_mid = {}
+        # Position each symbol was last quoted with, to requote after a fill.
+        self._quoted_position = {}
         # Per-symbol volatility estimate: [last sample time, last sample mid,
         # EWMA of squared log return per second].
         self._vol = {}
@@ -60,9 +62,21 @@ class MarketMakingStrategy:
         refresh_seconds = self.params(symbol)["order_refresh_seconds"]
 
         due = current_time - self.last_order_refresh.get(symbol, 0) > refresh_seconds * 1000
-        if due or self._market_moved(symbol):
-            await self.refresh_orders(symbol)
+        if due or self._market_moved(symbol) or self._position_changed(symbol):
+            # Set first, so a refresh that fails waits its turn instead of
+            # retrying on every quote.
             self.last_order_refresh[symbol] = current_time
+            await self.refresh_orders(symbol)
+
+    def _position_changed(self, symbol: str) -> bool:
+        """Whether a fill since the last quote calls for a new one right away.
+
+        Without short selling, shares just bought have no sell order resting
+        until the next requote.
+        """
+        if self.params(symbol).get("allow_short") or symbol not in self._quoted_position:
+            return False
+        return self.position_manager.get_position(symbol) != self._quoted_position[symbol]
 
     VOL_SAMPLE_SECONDS = 1.0
     VOL_HALFLIFE_SECONDS = 60.0
@@ -159,6 +173,7 @@ class MarketMakingStrategy:
 
         base_order_size = self.order_size(symbol, (bid_price + ask_price) / 2)
         current_position = self.position_manager.get_position(symbol)
+        self._quoted_position[symbol] = current_position
         
         try:
             market_bias = self.risk_manager.get_market_bias() or 0
@@ -189,6 +204,13 @@ class MarketMakingStrategy:
         
         buy_size = max(buy_size, 1)
         sell_size = max(sell_size, 1)
+
+        if not self.params(symbol).get("allow_short"):
+            # Alpaca rejects a short sale while a buy is open, and any order
+            # that would take a position through zero.
+            sell_size = min(sell_size, max(current_position, 0))
+            if current_position < 0:
+                buy_size = min(buy_size, -current_position)
         
         # Pass market_data_service to check_position_limits
         buy_allowed, adjusted_buy_size = self.risk_manager.check_position_limits(symbol, buy_price, buy_size, self.market_data_service)
@@ -196,8 +218,7 @@ class MarketMakingStrategy:
         
         buy_qty = adjusted_buy_size if buy_allowed and adjusted_buy_size > 0 else 0
         sell_qty = abs(adjusted_sell_size) if sell_allowed and adjusted_sell_size < 0 else 0
-        await self._replace_side(symbol, "buy", buy_qty, buy_price)
-        await self._replace_side(symbol, "sell", sell_qty, sell_price)
+        await self._replace_quotes(symbol, buy=(buy_qty, buy_price), sell=(sell_qty, sell_price))
 
         logger.info(f"Orders refreshed for {symbol}: Buy {buy_qty} @ ${buy_price:.2f}, "
                     f"Sell {sell_qty} @ ${sell_price:.2f}")
@@ -252,13 +273,33 @@ class MarketMakingStrategy:
         sell = max(sell, bid + tick)
         return round(buy, 2), round(sell, 2)
 
-    async def _replace_side(self, symbol: str, side: str, quantity: int, price: float):
-        """Make our resting `side` order `quantity` @ `price`.
+    async def _replace_quotes(self, symbol: str, buy=(0, 0.0), sell=(0, 0.0)):
+        """Make our resting orders match the (quantity, price) wanted on each side.
 
-        An order already resting at that price and size is left alone, so it
-        keeps its place in the queue; anything else on that side is cancelled.
-        If an old order can't be cancelled, no new one is placed until it is
-        gone, so failing cancels can't pile up live orders on one side.
+        Both sides' old orders are cancelled before anything new is placed:
+        after a jump the new buy can be priced above the old sell, which
+        Alpaca rejects as a potential wash trade.
+        """
+        to_place = []
+        for side, (quantity, price) in (("buy", buy), ("sell", sell)):
+            if await self._clear_side(symbol, side, quantity, price) and quantity > 0:
+                to_place.append((side, quantity, price))
+        for side, quantity, price in to_place:
+            try:
+                await self.order_manager.place_limit_order(symbol, side, quantity, price)
+            except Exception as e:
+                # One rejected order must not stop the other side or other
+                # symbols from being quoted; the next requote tries again.
+                logger.warning(f"Not quoting the {side} side of {symbol} for now: {e}")
+
+    async def _clear_side(self, symbol: str, side: str, quantity: int, price: float) -> bool:
+        """Cancel resting `side` orders that aren't `quantity` @ `price`.
+
+        Returns whether a new order is needed and safe to place. An order
+        already resting at that price and size is left alone, so it keeps its
+        place in the queue. If an old order can't be cancelled, no new one is
+        placed until it is gone, so failing cancels can't pile up live orders
+        on one side.
         """
         keep = None
         clear = True
@@ -272,5 +313,4 @@ class MarketMakingStrategy:
                 clear = False
         if not clear:
             logger.warning(f"Old {side} order for {symbol} is still open; not placing another yet")
-        elif keep is None and quantity > 0:
-            await self.order_manager.place_limit_order(symbol, side, quantity, price)
+        return clear and keep is None

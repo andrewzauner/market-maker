@@ -59,6 +59,8 @@ PARAMS = [
     ("order_notional", "Orders", "Order size", "$", 100,
      "Dollars of stock per order, so cheap and expensive stocks carry similar risk. 0 = use shares below."),
     ("order_size", "Orders", "Order size in shares", "shares", 1, "Used only when Order size is 0."),
+    ("allow_short", "Orders", "Sell without holding", "0 or 1", 1,
+     "0 = sell only shares already held, as Alpaca requires. 1 = always quote both sides, which only a simulation can do."),
     ("order_refresh_seconds", "Orders", "Requote every", "s", 1,
      "Cancel and replace the quotes this often, even if nothing moved."),
     ("requote_threshold_bps", "Orders", "Requote when price moves", "bps", 0.5,
@@ -75,7 +77,8 @@ PARAMS = [
     ("microprice_weight", "Pricing", "Microprice weight", "0-1", 0.25,
      "Fair value between the plain mid (0) and the size-weighted microprice (1)."),
     ("max_inventory_skew", "Pricing", "Max long/short imbalance", "0-1", 0.05,
-     "Refuse orders that tilt the book further than this net long or short (1 = no limit)."),
+     "Refuse orders that tilt the book further than this net long or short (1 = no limit). "
+     "Only used when Sell without holding is 1."),
     ("latency", "Simulation", "Order latency", "s", 0.05,
      "Delay before a new order or cancel reaches the simulated exchange.", ),
     ("fee_per_share", "Simulation", "Fee per share", "$", 0.0005, "Commission charged on every share traded."),
@@ -300,6 +303,8 @@ class DashboardServer:
                 out[key] = SIM_PARAMS[key]
             else:
                 out[key] = (config.get(uni.section_for_key(key)) or {}).get(key)
+                if isinstance(out[key], bool):
+                    out[key] = int(out[key])  # the page's inputs are numeric
         return out
 
     def presets(self) -> dict:

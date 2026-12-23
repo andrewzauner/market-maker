@@ -20,6 +20,7 @@
     "market_making": {
         "spread_factor": 0,
         "order_size": 2,
+        "allow_short": false,
         "order_refresh_seconds": 10,
         "min_spread_bps": 10,
         "market_bias_threshold": 0.005,

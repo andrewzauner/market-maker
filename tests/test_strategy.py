@@ -5,6 +5,7 @@ from market_maker.strategy import MarketMakingStrategy
 
 MM_PARAMS = {
     "spread_factor": 0.2,
+    "allow_short": True,
     "order_size": 2,
     "order_refresh_seconds": 10,
     "min_spread_bps": 5,
