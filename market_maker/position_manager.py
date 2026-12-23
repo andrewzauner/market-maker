@@ -6,7 +6,8 @@ logger = logging.getLogger("MarketMaker")
 class PositionManager:
     """Manages and tracks positions"""
     
-    def __init__(self, api_config: dict):
+    def __init__(self, api_config: dict, client=None):
+        """`client` is an alpaca-py TradingClient to use instead of creating one."""
         self.api_config = api_config
         self.positions: Dict[str, int] = {}
         self.avg_entry_prices: Dict[str, float] = {}
@@ -17,44 +18,48 @@ class PositionManager:
         self.short_exposure = 0.0  # Total value of short positions
         
         if not api_config.get("debug", False):
-            self._init_api_connection()
+            self._load_account(client)
         else:
             logger.info("Running in debug mode, skipping real API connection")
     
-    def _init_api_connection(self):
+    def _load_account(self, client=None):
+        """Load cash and positions from the broker.
+
+        Raises RuntimeError if that fails: trading on as if the account were
+        flat would get every position, limit and P&L figure wrong.
+        """
         provider = self.api_config["provider"].lower()
-        if provider == "alpaca":
-            try:
+        if provider != "alpaca":
+            raise RuntimeError(f"Unsupported API provider: {provider}")
+        try:
+            if client is None:
                 from alpaca.trading.client import TradingClient
-                self.client = TradingClient(
+                client = TradingClient(
                     api_key=self.api_config["key"],
                     secret_key=self.api_config["secret"],
                     paper=self.api_config.get("paper_trading", True)
                 )
-                account = self.client.get_account()
-                self.initial_cash = float(account.cash)
-                self.current_cash = self.initial_cash
-                logger.info(f"Account connected. Cash balance: ${self.initial_cash}")
-                
-                positions = self.client.get_all_positions()
-                for position in positions:
-                    symbol = position.symbol
-                    qty = int(position.qty)
-                    avg_price = float(position.avg_entry_price)
-                    self.positions[symbol] = qty
-                    self.avg_entry_prices[symbol] = avg_price
-                    if qty > 0:
-                        self.long_exposure += qty * avg_price
-                    elif qty < 0:
-                        self.short_exposure += abs(qty * avg_price)
-                    logger.info(f"Existing position: {symbol}, {qty} shares, avg price: ${avg_price}")
-            except ImportError:
-                logger.error("Alpaca SDK not installed. Run 'pip install alpaca-py'")
-            except Exception as e:
-                logger.error(f"Error connecting to Alpaca API: {e}")
-        else:
-            logger.error(f"Unsupported API provider: {provider}")
-    
+            self.client = client
+            self.initial_cash = float(client.get_account().cash)
+            self.current_cash = self.initial_cash
+            logger.info(f"Account connected. Cash balance: ${self.initial_cash}")
+
+            for position in client.get_all_positions():
+                symbol, held = position.symbol, float(position.qty)
+                qty = int(held)
+                if qty != held:
+                    logger.warning(f"{symbol}: tracking {qty} of {held} shares; fractional shares are ignored")
+                if qty == 0:
+                    continue
+                self.positions[symbol] = qty
+                self.avg_entry_prices[symbol] = float(position.avg_entry_price)
+                logger.info(f"Existing position: {symbol}, {qty} shares, avg price: ${self.avg_entry_prices[symbol]}")
+        except ImportError as e:
+            raise RuntimeError("Alpaca SDK not installed. Run 'pip install alpaca-py'") from e
+        except Exception as e:
+            raise RuntimeError(f"Couldn't load the account from Alpaca: {e}") from e
+        self._recompute_exposure()
+
     def update_position(self, symbol: str, quantity: int, price: float):
         """Apply a fill of `quantity` shares (positive = buy, negative = sell) at `price`.
 
