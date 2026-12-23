@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 from typing import Tuple, Optional
 from datetime import datetime
 import time
@@ -10,7 +12,10 @@ logger = logging.getLogger("MarketMaker")
 class RiskManager:
     """Manages risk parameters and enforces trading limits"""
     
-    def __init__(self, config_manager: ConfigManager, position_manager: PositionManager, clock=None):
+    def __init__(self, config_manager: ConfigManager, position_manager: PositionManager, clock=None,
+                 state_path: Optional[str] = None):
+        """`state_path` is a file that keeps the day's P&L and any halt across
+        restarts (live trading only; None keeps everything in memory)."""
         self.config_manager = config_manager
         # Zero-arg callable returning epoch seconds; backtests pass a replay clock
         # so the daily P&L reset follows replayed dates.
@@ -27,6 +32,76 @@ class RiskManager:
         self.day_start_pnl = 0.0
         self._needs_day_baseline = False
         self.last_spy_price = None  # For market bias tracking
+        # Day P&L carried over from before a restart, used by the next baseline.
+        self._carried_pnl = 0.0
+        # Held positions with no price yet when the baseline was taken.
+        self._unpriced = set()
+        self.state_path = state_path
+        self._saved_state = None
+        if state_path:
+            # Positions loaded from the broker carry P&L from before today.
+            self._needs_day_baseline = True
+            self._load_state()
+
+    def _load_state(self):
+        """Pick up today's P&L and halt from an earlier run on the same day."""
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                state = json.load(f)
+            date, day_pnl, halted = state["date"], float(state["day_pnl"]), bool(state["halted"])
+        except FileNotFoundError:
+            return
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            raise RuntimeError(f"Can't read today's risk state from {self.state_path} ({e!r}). "
+                               "Delete the file to start with a fresh daily limit.") from e
+        if date != self.last_reset.isoformat():
+            return
+        self._saved_state = state
+        self._carried_pnl = day_pnl
+        self.trading_allowed = not halted
+        logger.info(f"Resuming today's P&L from an earlier run: ${day_pnl:.2f}")
+        if halted:
+            logger.warning("A daily P&L limit already stopped trading today, so it stays stopped until "
+                           f"tomorrow. Delete {self.state_path} to override.")
+
+    def _save_state(self, day_pnl: float):
+        if not self.state_path:
+            return
+        state = {"date": self.last_reset.isoformat(), "day_pnl": round(day_pnl, 2),
+                 "halted": not self.trading_allowed}
+        if state == self._saved_state:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+            # Replace in one step so a crash can't leave a half-written file.
+            temp_path = f"{self.state_path}.tmp"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            os.replace(temp_path, self.state_path)
+            self._saved_state = state
+        except OSError as e:
+            logger.error(f"Couldn't save risk state to {self.state_path}, will retry: {e}")
+
+    def _update_day_baseline(self, market_data_service, cumulative_pnl: float):
+        """Set the cumulative P&L that counts as zero for today.
+
+        A held position only shows its P&L once a quote arrives. If that is
+        after the baseline was taken, what it shows then was made earlier, so
+        it moves into the baseline instead of counting as today's.
+        """
+        positions = self.position_manager.positions
+        if self._needs_day_baseline:
+            self.day_start_pnl = cumulative_pnl - self._carried_pnl
+            self._carried_pnl = 0.0
+            self._needs_day_baseline = False
+            self._unpriced = {s for s in positions if not market_data_service.get_current_price(s)}
+            return
+        for symbol in list(self._unpriced):
+            price = market_data_service.get_current_price(symbol)
+            if price:
+                self.day_start_pnl += self.position_manager.get_unrealized_pnl(symbol, price)
+            if price or symbol not in positions:
+                self._unpriced.discard(symbol)
     
     def check_position_limits(self, symbol: str, price: float, quantity: int, market_data_service=None) -> Tuple[bool, int]:
         """Check if a trade would exceed position limits
@@ -100,11 +175,13 @@ class RiskManager:
         Returns whether trading should continue
         """
         cumulative_pnl = self.position_manager.get_total_pnl(market_data_service)
-        if self._needs_day_baseline:
-            # First check of a new day: today's P&L is measured from here.
-            self.day_start_pnl = cumulative_pnl
-            self._needs_day_baseline = False
+        self._update_day_baseline(market_data_service, cumulative_pnl)
         total_pnl = cumulative_pnl - self.day_start_pnl
+        allowed = self._check_pnl_limits(total_pnl)
+        self._save_state(total_pnl)
+        return allowed
+
+    def _check_pnl_limits(self, total_pnl: float) -> bool:
 
         # Update daily high/low
         self.daily_high_pnl = max(self.daily_high_pnl, total_pnl)
@@ -136,6 +213,7 @@ class RiskManager:
             self.daily_low_pnl = float('inf')
             self.trading_allowed = True
             self._needs_day_baseline = True
+            self._carried_pnl = 0.0
             self.last_reset = current_date
             logger.info("Daily P&L limits reset")
     
