@@ -169,19 +169,26 @@ Sweeps report two measures for the test days, each with a **t-statistic** (how m
 
 The download is about 1.6 GB and 19 million quotes for 74 symbols over 5 days, and takes about 30 minutes. It stays under Alpaca's free-plan limit of 200 requests a minute. Each symbol is replayed on its own with SPY (thinned to one quote a second) as the market-bias benchmark. For every symbol-day the results record what the market looked like: price, quoted spread in cents and bps, how often the spread was one cent, size at the best price, how many times a minute lit volume turned that queue over, and one-minute volatility. Next to that they record fills, P&L and markouts. The portfolio limits apply across symbols in live trading but per symbol here, so read the results as what each name contributes.
 
-What 74 symbols over Dec 14-18, 2026 showed (chosen on Dec 14-16, checked on Dec 17-18, $1,000 orders, 0.2 s latency):
+What 74 symbols over 44 trading days (Oct 19 - Dec 18, 2026) showed, deciding from SIP quotes, with $1,000 orders, `spread_factor` 0 and 0.2 s latency. Each t is in brackets:
 
-| Setting | Dec 14-16 | Dec 17-18 |
-|---|---|---|
-| No volatility spread, 5 bps minimum | -$811 (-0.46c/share) | -$404 (-0.44c/share) |
-| `vol_spread_factor` 3, 10 bps minimum | +$37 (+0.22c/share) | +$15 (+0.13c/share) |
-| ... plus microprice, inventory skew 0.5 bps | +$110 (+0.64c/share) | +$52 (+0.46c/share) |
+| `vol_spread_factor` | `min_spread_bps` | Shares | P&L | 30s mark | 30s mark per share |
+|---|---|---|---|---|---|
+| 0 | 5 | 2,733,578 | -$13,429 (-12.5) | -$15,988 (-16.8) | -0.58c |
+| 0 | 20 | 528,072 | -$2,066 (-2.9) | -$3,286 (-8.4) | -0.62c |
+| 3 | 10 (`config.example.json`) | 220,565 | -$457 (-0.4) | -$1,380 (-6.9) | -0.63c |
+| 3 | 20 | 148,782 | +$102 (0.1) | -$998 (-7.4) | -0.67c |
+| 5 | 20 | 56,079 | +$443 (0.5) | -$321 (-3.0) | -0.57c |
+| 8 | 5 | 66,930 | +$678 (0.6) | -$373 (-2.0) | -0.56c |
+| 8 | 20 | 31,559 | +$343 (0.4) | -$229 (-2.5) | -0.73c |
 
-Scaling the spread to each symbol's volatility removes most of the loss across every minimum spread tried. The quotes stop sitting where fast moves run them over. It doesn't create a dependable profit: the best settings on the first three days ranged from -$95 to +$52 on the last two. Picking symbols by their earlier P&L didn't help either. Names chosen for +3c/share on Dec 14-16 made +0.1-0.3c/share on Dec 17-18, the same as trading all of them. Per-symbol results over 30-minute windows are mostly noise.
+- **No setting has an edge.** All 12 combinations tried (0, 3, 5, 8 by 5, 10, 20 bps) have a negative 30s mark, in both the first and second 22 days. The positive P&Ls are inventory drift, and none can be told apart from zero.
+- **Wider quotes lose less because they trade less.** The loss per share stays between 0.5c and 0.75c throughout. Scaling the spread to volatility avoids most of the losing trades but doesn't make the remaining ones better.
+- **Choosing settings from recent days didn't help.** Trading the previous 10 days' best setting by P&L lost $565 over the next 34 days (t = -0.5); choosing by 30s mark lost $70 (t = -0.1). The best single setting in hindsight made $639.
+- **Short tests mislead.** The `config.example.json` settings made $50 over Dec 14-18 alone, and lost $457 over all 44 days.
 
-`config.example.json` uses the middle row's settings ($1,000 orders, `vol_spread_factor` 3, 10 bps minimum), with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
+`config.example.json` uses $1,000 orders, `vol_spread_factor` 3 and a 10 bps minimum, with `spread_factor` 0 for the reason in [Live data: IEX vs SIP](#live-data-iex-vs-sip). `config.json` keeps whatever you have set.
 
-Two other ideas were tested on these 5 days and dropped, because both lost money (the t-statistics here count symbol-days, so they are somewhat overstated):
+Two other ideas were tested on Dec 14-18 only and dropped, because both lost money (the t-statistics here count symbol-days, so they are somewhat overstated):
 
 - **Leaning quotes with the last few seconds' move** (momentum). Mild settings were noise. A weight of 2 lost $618 on the test days (t = -5.3), because leaning toward the move puts the aggressive quote where the price is running.
 - **Exiting aged inventory at the best price**: once a position was 10-120 seconds old, the reducing order joined the touch. This lost $175-$509 on the test days (t = -3 to -7). An order at the best price gets the toxic fills, whatever it is for.
@@ -257,6 +264,6 @@ pytest
 ## Limitations & roadmap
 
 - `strategies/` is an empty placeholder package — there's currently only one strategy (`MarketMakingStrategy` in `market_maker/strategy.py`), not a pluggable strategy interface. Treat the folder as a marker for future work, not working code.
-- The quote-replay backtester has no market impact: the bot's own orders never move the recorded quotes or trades, and queue position is an estimate (see below), so treat its P&L as an estimate, not a forecast. Across 74 symbols and 5 days (see [Test across a universe of symbols](#test-across-a-universe-of-symbols)), quoting at or near the touch loses about 0.45c a share. Tight quotes capture 1.5–2c a share at the fill and give most or all of it back within a second. Volatility-scaled spreads bring that to about break-even, but no setting made money reliably out of sample. Alpaca doesn't pass on exchange maker rebates, and the bot joins the back of every queue.
+- The quote-replay backtester has no market impact: the bot's own orders never move the recorded quotes or trades, and queue position is an estimate (see below), so treat its P&L as an estimate, not a forecast. Across 74 symbols and 44 days (see [Test across a universe of symbols](#test-across-a-universe-of-symbols)), every setting tried earned the spread at the fill, gave it all back within a second, and was down 0.5–0.75c a share after 30 seconds. Volatility-scaled spreads lose far less in total, by trading less, but no setting had an edge. Alpaca doesn't pass on exchange maker rebates, and the bot joins the back of every queue.
 - `RiskManager` and `PositionManager` are in-memory only; state doesn't persist across restarts, and on startup `PositionManager` trusts whatever Alpaca reports as the current account state.
 - The simulated broker (`SimulatedTradingClient`) fills an order in two ways. (1) The quote crosses it: a buy fills when the ask drops to or below its limit, a sell when the bid reaches or exceeds it, up to the displayed size. A resting order fills at its limit; one that is marketable on arrival fills at the quote. (2) A trade print reaches it, when a trades file is replayed. An order that joins the best price waits behind the size already displayed there. That queue shrinks when the displayed size does (cancels) and when trades print at its price. Once the queue ahead is used up, further trades at that price fill the order. An order that improves on the best price fills on the first trade there. Trades off-exchange (FINRA TRF) or with non-book sale conditions (average price, derivatively priced, out of sequence and so on) are ignored. Large orders go through `partially_filled`. There is no hidden liquidity or market impact, and in `examples/simple_run.py` the prices are a synthetic random walk, so simulated P&L there is only a rough guide. The simulated broker learns quotes from the `market_data` passed to `OrderManager`; without it, simulated orders never fill.
