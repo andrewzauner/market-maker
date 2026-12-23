@@ -54,6 +54,11 @@ class ConfigManager:
         "market_making": {
             "spread_factor": 0.1,
             "order_size": 1,
+            # Off: buy first and sell only shares already held, which is all
+            # Alpaca allows (it rejects a short sale while a buy is open, and
+            # any sell larger than the position). On quotes both sides always;
+            # only useful for simulating a broker without those rules.
+            "allow_short": False,
             "order_refresh_seconds": 30,
             "min_spread_bps": 5,
             "market_bias_threshold": 0.005,

@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import os
+import sys
 from market_maker.config_manager import ConfigManager
 from market_maker.position_manager import PositionManager
 from market_maker.market_data_service import MarketDataService
-from market_maker.order_manager import OrderManager
+from market_maker.order_manager import AlpacaTradingClient, OrderManager
 from market_maker.risk_manager import RiskManager
 from market_maker.strategy import MarketMakingStrategy
 from market_maker.runtime import run_risk_checks, shutdown
@@ -39,6 +40,25 @@ def setup_logging(debug_mode):
 logger = logging.getLogger("MarketMaker")
 
 
+async def connect_live(api_config, client=None):
+    """Clear orders left by an earlier run, then load the account.
+
+    In that order, so a leftover order can't fill after positions are read.
+    Raises if either fails: the bot must not trade from a wrong starting state.
+    """
+    try:
+        client = client or AlpacaTradingClient(api_config)
+        await client.cancel_leftover_orders()
+    except Exception as e:
+        raise RuntimeError(f"Couldn't check Alpaca for orders left by an earlier run: {e}") from e
+    return client, PositionManager(api_config, client=client.client)
+
+
+def risk_state_path(api_config):
+    account = "paper" if api_config.get("paper_trading", True) else "live"
+    return os.path.join("data", f"risk_state_{account}.json")
+
+
 async def main():
     config_manager = ConfigManager()
     debug = config_manager.get_debug_mode()
@@ -47,12 +67,18 @@ async def main():
     api_config = config_manager.get_api_config()
     symbols = config_manager.get_symbols()
 
-    position_manager = PositionManager({**api_config, "debug": debug})
+    if debug:
+        client, state_path = None, None
+        position_manager = PositionManager({**api_config, "debug": True})
+    else:
+        state_path = risk_state_path(api_config)
+        client, position_manager = await connect_live({**api_config, "debug": False})
     market_data_service = MarketDataService(api_config, symbols, debug=debug)
     # In debug mode the simulated broker watches these quotes to decide when orders fill.
-    order_manager = OrderManager(api_config, position_manager, debug=debug, market_data=market_data_service)
+    order_manager = OrderManager(api_config, position_manager, debug=debug, client=client,
+                                 market_data=market_data_service)
 
-    risk_manager = RiskManager(config_manager, position_manager)
+    risk_manager = RiskManager(config_manager, position_manager, state_path=state_path)
     strategy = MarketMakingStrategy(config_manager, market_data_service, position_manager, order_manager, risk_manager)
 
     await strategy.initialize()
@@ -99,3 +125,6 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+    except Exception as e:
+        logger.critical(f"Market maker stopped: {e}", exc_info=not isinstance(e, RuntimeError))
+        sys.exit(1)

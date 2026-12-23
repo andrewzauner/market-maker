@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 import asyncio
 import itertools
 import random
+import uuid
 
 # Logging is configured once in main.py; just use the shared logger here.
 logger = logging.getLogger("MarketMaker")
@@ -41,6 +42,10 @@ class AlpacaTradingClient(TradingClientInterface):
     (and with it, the market data websocket).
     """
 
+    # Starts the client_order_id of every order the bot places, so orders left
+    # by a crash can be told apart from ones placed by hand.
+    ORDER_ID_PREFIX = "mmbot-"
+
     def __init__(self, api_config: dict, client=None):
         if client is None:
             from alpaca.trading.client import TradingClient
@@ -62,6 +67,7 @@ class AlpacaTradingClient(TradingClientInterface):
             side=OrderSide(order_request["side"]),
             limit_price=order_request["limit_price"],
             time_in_force=TimeInForce(order_request["time_in_force"]),
+            client_order_id=f"{AlpacaTradingClient.ORDER_ID_PREFIX}{uuid.uuid4().hex}",
         )
 
     async def submit_order(self, order_request: dict):
@@ -73,6 +79,38 @@ class AlpacaTradingClient(TradingClientInterface):
 
     async def get_order(self, order_id):
         return await asyncio.to_thread(self.client.get_order_by_id, order_id)
+
+    async def cancel_leftover_orders(self, timeout: float = 15, poll_seconds: float = 0.5) -> int:
+        """Cancel orders an earlier run left open, e.g. after a crash.
+
+        Only touches orders this bot placed. Returns how many there were, once
+        the broker confirms they are gone; raises RuntimeError if any is still
+        open after `timeout` seconds.
+        """
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        request = GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)
+        deadline = time.monotonic() + timeout
+        seen = set()
+        while True:
+            orders = [o for o in await asyncio.to_thread(self.client.get_orders, request)
+                      if (o.client_order_id or "").startswith(self.ORDER_ID_PREFIX)]
+            if not orders:
+                return len(seen)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Orders from an earlier run are still open: "
+                                   + ", ".join(f"{o.symbol} (id {o.id})" for o in orders))
+            for order in orders:
+                if order.id not in seen:
+                    logger.warning(f"Cancelling an order left by an earlier run: {order.symbol} (id {order.id})")
+                    seen.add(order.id)
+                if _status_str(order.status) != "pending_cancel":
+                    try:
+                        await self.cancel_order(order.id)
+                    except Exception as e:
+                        logger.warning(f"Error cancelling order {order.id}: {e}")
+            await asyncio.sleep(poll_seconds)
 
 
 class SimulatedOrder:

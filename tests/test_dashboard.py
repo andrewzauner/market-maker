@@ -15,7 +15,7 @@ T0 = 1_765_000_000.0
 def config(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({
-        "market_making": {"spread_factor": 0.2, "order_size": 2, "order_refresh_seconds": 1, "min_spread_bps": 5},
+        "market_making": {"allow_short": True, "spread_factor": 0.2, "order_size": 2, "order_refresh_seconds": 1, "min_spread_bps": 5},
     }))
     return ConfigManager(config_file=str(path))
 
