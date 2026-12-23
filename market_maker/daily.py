@@ -266,6 +266,16 @@ def final_prices(close: pd.DataFrame) -> pd.DataFrame:
     return filled
 
 
+def choose(rank: np.ndarray, scores: np.ndarray, closes: np.ndarray, held, holdings: int = 20,
+           universe: int = 500, keep_within: float = 2.0) -> list:
+    """Column numbers to hold next, from one day's values. The paper trial uses this too."""
+    usable = (rank <= universe) & ~np.isnan(closes) & ~np.isnan(scores)
+    best = np.flatnonzero(usable)
+    best = best[np.argsort(-scores[best], kind="stable")]
+    keep = [j for j in best[:int(holdings * keep_within)] if j in held][:holdings]
+    return keep + [j for j in best if j not in keep][:holdings - len(keep)]
+
+
 def backtest(panel: dict, score: pd.DataFrame, start: str, end: str, holdings: int = 20, universe: int = 500,
              keep_within: float = 2.0, slippage_bps: float = 5.0, bankroll: float = 10_000.0, offset: int = 0,
              costs: Optional[dict] = None, final: Optional[pd.DataFrame] = None) -> dict:
@@ -311,11 +321,7 @@ def backtest(panel: dict, score: pd.DataFrame, start: str, end: str, holdings: i
             chosen = None
         equity.append(cash + sum(q * final[i, j] for j, q in held.items()))
         if review[i]:
-            usable = (rank[i] <= universe) & ~np.isnan(closes[i]) & ~np.isnan(scores[i])
-            best = np.flatnonzero(usable)
-            best = best[np.argsort(-scores[i][best], kind="stable")]
-            keep = [j for j in best[:int(holdings * keep_within)] if j in held][:holdings]
-            chosen = keep + [j for j in best if j not in keep][:holdings - len(keep)]
+            chosen = choose(rank[i], scores[i], closes[i], held, holdings, universe, keep_within)
     curve = pd.Series(equity, index=index[first - 1:stop])
     return {"returns": curve.pct_change().iloc[1:], "equity": curve, "costs": paid, "trades": trades}
 

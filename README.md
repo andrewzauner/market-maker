@@ -260,6 +260,18 @@ Momentum beat SPY in both periods, but it doesn't hold up under closer checks ov
 
 Weekly versions of buying recent losers paid 8-11% a year in costs. Skipping stocks when SPY was below its 200-day average lowered returns for almost every rule. Both periods have now been used, so a new rule needs new data to be checked on.
 
+#### Paper trial of momentum
+
+New data is the fairest test left, so 6-month momentum has been running in an Alpaca paper account since Dec 23, 2026, starting from $10,000 of pretend money. Its settings are fixed in `market_maker/paper_trial.py`.
+
+```bash
+python -m market_maker.paper_trial preview   # what it would trade now; sends nothing
+python -m market_maker.paper_trial run       # once a month, on the first trading day, while the market is open
+python -m market_maker.paper_trial status    # result so far, after estimated IBKR fees, against SPY
+```
+
+`run` is safe to repeat: it trades once a month, and only retries orders that never reached Alpaca. The trial keeps its own books in `data/paper_trial.json` (don't delete them mid-trial) and can only reach Alpaca's paper address. Don't run the live bot on the same symbols in the same account. Dividends are not counted, for the trial or for SPY. A holding that is bought out or delisted has no price, and `run` stops until its books are corrected by hand.
+
 ### Live data: IEX vs SIP
 
 Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange whose book is often wider than the consolidated (SIP) quote and sometimes stale against it. Every backtest above decides from SIP quotes, which a free-plan bot never sees. The live feed is set by `api.data_feed` (`"iex"` by default, `"sip"` with a paid data plan).
