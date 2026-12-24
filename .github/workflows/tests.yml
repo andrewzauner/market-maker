@@ -30,10 +30,10 @@ jobs:
       - run: docker run --rm paper-trial python -m market_maker.paper_trial --help
       - name: The service starts, keeps running without a connection, and logs why
         run: |
-          docker run -d --name t --network none -e MARKET_MAKER_API_KEY=x -e MARKET_MAKER_API_SECRET=x paper-trial
+          docker run -d --name trial --network none -e MARKET_MAKER_API_KEY=x -e MARKET_MAKER_API_SECRET=x paper-trial
           sleep 5
-          docker logs t
-          docker logs t 2>&1 | grep -q "Paper trial running"
-          test "$(docker inspect -f '{{.State.Running}}' t)" = true
+          docker logs trial
+          docker logs trial 2>&1 | grep -q "Paper trial running"
+          test "$(docker inspect -f '{{.State.Running}}' trial)" = true
       - name: No keys or data inside
         run: test "$(docker run --rm paper-trial sh -c 'find /app -type f -name "*.py" | wc -l; find /app -type f ! -name "*.py" ! -name "*.pyc" | wc -l' | xargs)" = "4 0"
