@@ -266,21 +266,34 @@ def final_prices(close: pd.DataFrame) -> pd.DataFrame:
     return filled
 
 
-def backtest(panel: dict, score: pd.DataFrame, start: str, end: str, holdings: int = 20, universe: int = 500,
-             keep_within: float = 2.0, slippage_bps: float = 5.0, bankroll: float = 10_000.0, offset: int = 0,
-             costs: Optional[dict] = None, final: Optional[pd.DataFrame] = None) -> dict:
-    """Hold the best `holdings` scores in equal amounts, reviewed monthly.
+def choose(rank: np.ndarray, scores: np.ndarray, closes: np.ndarray, held, holdings: int = 20,
+           universe: int = 500, keep_within: float = 2.0) -> list:
+    """Column numbers to hold next, from one day's values. The paper trial uses this too."""
+    usable = (rank <= universe) & ~np.isnan(closes) & ~np.isnan(scores)
+    best = np.flatnonzero(usable)
+    best = best[np.argsort(-scores[best], kind="stable")]
+    keep = [j for j in best[:int(holdings * keep_within)] if j in held][:holdings]
+    return keep + [j for j in best if j not in keep][:holdings - len(keep)]
 
-    Chosen at the close `offset` trading days after month end and bought at the
-    next open. A holding is kept while it ranks within `keep_within` x
+
+def backtest(panel: dict, score: pd.DataFrame, start: str, end: str, holdings: int = 20, universe: int = 500,
+             keep_within: float = 2.0, slippage_bps: float = 5.0, bankroll: float = 10_000.0, every: str = "month", offset: int = 0,
+             costs: Optional[dict] = None, final: Optional[pd.DataFrame] = None) -> dict:
+    """Hold the best `holdings` scores in equal amounts, reviewed `every` month, week or day.
+
+    Chosen at the close `offset` trading days after the period's end and bought
+    at the next open. A holding is kept while it ranks within `keep_within` x
     `holdings`, and small drifts are left alone, to save fees.
     """
     close, opens, rank = panel["close"], panel["open"].values, panel["rank"].values
     index, closes, scores = close.index, close.values, score.values
     final = (final_prices(close) if final is None else final).values
     model = CostModel(costs or {"commission_plan": "ibkr_tiered"})
-    month = index.year * 12 + index.month
-    review = np.append(month[1:] != month[:-1], False)
+    if every == "day":
+        review = np.ones(len(index), bool)
+    else:
+        period = index.to_period({"month": "M", "week": "W"}[every])
+        review = np.append(period[1:] != period[:-1], False)
     review = np.concatenate([np.zeros(offset, bool), review[:len(review) - offset]])
     first, stop = index.searchsorted(pd.Timestamp(start)), index.searchsorted(pd.Timestamp(end), side="right")
     if first < 1 or first >= stop:
@@ -311,11 +324,7 @@ def backtest(panel: dict, score: pd.DataFrame, start: str, end: str, holdings: i
             chosen = None
         equity.append(cash + sum(q * final[i, j] for j, q in held.items()))
         if review[i]:
-            usable = (rank[i] <= universe) & ~np.isnan(closes[i]) & ~np.isnan(scores[i])
-            best = np.flatnonzero(usable)
-            best = best[np.argsort(-scores[i][best], kind="stable")]
-            keep = [j for j in best[:int(holdings * keep_within)] if j in held][:holdings]
-            chosen = keep + [j for j in best if j not in keep][:holdings - len(keep)]
+            chosen = choose(rank[i], scores[i], closes[i], held, holdings, universe, keep_within)
     curve = pd.Series(equity, index=index[first - 1:stop])
     return {"returns": curve.pct_change().iloc[1:], "equity": curve, "costs": paid, "trades": trades}
 
@@ -335,10 +344,14 @@ def summarize(returns: pd.Series, reference: pd.DataFrame) -> dict:
             "beta": coef[1], "alpha": coef[0] * 252, "t": coef[0] / error if error > 1e-12 else 0.0}
 
 
-def compare(panel: dict, rule: str, start: str, end: str, offsets: Sequence[int] = (0, 5, 10, 15), **options) -> dict:
-    """A rule against SPY. Four copies, each reviewed in a different week, stop one lucky date deciding the result."""
+OFFSETS = {"month": (0, 5, 10, 15), "week": (0, 1, 2, 3), "day": (0,)}
+
+
+def compare(panel: dict, rule: str, start: str, end: str, every: str = "month", **options) -> dict:
+    """A rule against SPY. Copies reviewed on different days stop one lucky date deciding the result."""
     score, final = RULES[rule](panel), final_prices(panel["close"])
-    runs = [backtest(panel, score, start, end, offset=o, final=final, **options) for o in offsets]
+    runs = [backtest(panel, score, start, end, every=every, offset=o, final=final, **options)
+            for o in OFFSETS[every]]
     returns = pd.concat([r["returns"] for r in runs], axis=1).mean(axis=1)
     reference = panel["reference"]
     market = reference[BENCHMARK].pct_change(fill_method=None).reindex(returns.index).fillna(0)
@@ -354,6 +367,7 @@ def main(argv=None):
     b.add_argument("--rule", choices=sorted(RULES), default="momentum")
     b.add_argument("--start", default="2017-01-01")
     b.add_argument("--end", default="2100-01-01")
+    b.add_argument("--every", choices=sorted(OFFSETS), default="month", help="how often holdings are reviewed")
     b.add_argument("--holdings", type=int, default=20)
     b.add_argument("--universe", type=int, default=500, help="choose among this many most-traded stocks")
     b.add_argument("--slippage-bps", type=float, default=5.0)
@@ -367,7 +381,7 @@ def main(argv=None):
         panel = download(AlpacaBars(api["key"], api["secret"]), args.root)
         print(f"{panel['close'].shape[1]} companies, {panel['close'].shape[0]} days in {args.root}")
         return
-    table = compare(load_panel(args.root), args.rule, args.start, args.end, holdings=args.holdings,
+    table = compare(load_panel(args.root), args.rule, args.start, args.end, every=args.every, holdings=args.holdings,
                     universe=args.universe, slippage_bps=args.slippage_bps, bankroll=args.bankroll)
     print(f"{'':10}{'yearly':>9}{'swings':>9}{'worst':>9}{'sharpe':>8}{'alpha':>9}{'t':>6}")
     for name, s in table.items():

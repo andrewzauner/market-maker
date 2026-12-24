@@ -261,6 +261,9 @@ python -m market_maker.daily download
 
 # 6-month momentum: the 20 best of the 500 most-traded stocks, reviewed monthly, against SPY. --rule random is the control.
 python -m market_maker.daily backtest --start 2017-01-01 --end 2021-12-31
+
+# The same, checked every day instead of every month.
+python -m market_maker.daily backtest --every day
 ```
 
 **Delisted companies matter.** Alpaca's asset list leaves out many of them (Twitter, Activision, Silicon Valley Bank), but still serves their prices, so the download asks for every possible ticker of up to four letters. Tickers reused by another company are split, and companies that changed ticker are counted once.
@@ -283,6 +286,37 @@ Momentum beat SPY in both periods, but it doesn't hold up under closer checks ov
 - **It depends on the universe.** Choosing from the 200, 300 or 1,000 most-traded stocks instead of 500 cuts the yearly return from 25% to 14-18%, with a lower Sharpe than SPY each time.
 
 Weekly versions of buying recent losers paid 8-11% a year in costs. Skipping stocks when SPY was below its 200-day average lowered returns for almost every rule. Both periods have now been used, so a new rule needs new data to be checked on.
+
+#### Paper trial of momentum
+
+New data is the fairest test left, so 6-month momentum runs in an Alpaca paper account, starting from $10,000 of pretend money on Dec 23, 2026. It checks its picks every trading day. It was meant to check monthly, but from the trial's second day it was changed to daily, because daily did no worse in the backtest:
+
+| Checked every | Yearly 2017-2026 | Worst drop | Sharpe |
+|---|---|---|---|
+| Month | 25.1% | -54% | 0.67 |
+| Week | 26.8% | -47% | 0.71 |
+| Day | 29.2% | -45% | 0.76 |
+| *Hold SPY* | *14.3%* | *-34%* | *0.70* |
+
+The gaps are small enough to be luck. In [Ken French's data](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html) the top tenth of US stocks by 12-month momentum, less an assumed 1.5% a year in costs, beat the market by 4.9% a year for its risk from 1927 to October 2026, but only by 0.6% since 2000. So treat the trial as a check on the trading code and costs: at the backtest's size, telling the edge from luck would take decades.
+
+```bash
+python -m market_maker.paper_trial serve     # runs by itself, every trading day at 09:35 New York time
+python -m market_maker.paper_trial status    # result so far, after estimated IBKR fees, against SPY; changes nothing
+python -m market_maker.paper_trial preview   # what it would trade now; sends nothing
+python -m market_maker.paper_trial run       # today's trades, now
+```
+
+It can only reach Alpaca's paper address. Its settings are fixed in `market_maker/paper_trial.py`. It keeps its own books in `data/paper_trial.json`: ticker changes, splits and buyouts are followed (a buyout is booked at the last known price), and it stops trading if the books and the account disagree. Dividends are not counted, for the trial or for SPY. Don't trade the same stocks in that account by other means.
+
+**On a NAS** (any that runs Docker, Intel/AMD or 64-bit ARM; about 512 MB of free memory):
+
+1. Copy or clone this repository to the NAS.
+2. Copy `.env.example` to `.env` and fill in the Alpaca **paper** keys.
+3. To continue a trial, stop it where it runs now and copy its `data/paper_trial.json` into `data/`. Never run two copies.
+4. Run `docker compose up -d --build`. It restarts by itself after a reboot.
+
+`docker logs paper-trial` shows what it did, and `docker exec paper-trial python -m market_maker.paper_trial status` shows the result so far. The container turns "unhealthy" if the service hasn't worked for 45 minutes.
 
 ### Live data: IEX vs SIP
 

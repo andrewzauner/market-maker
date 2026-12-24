@@ -11,6 +11,7 @@ data/
 
 # Secrets / local config
 config.json
+.env
 
 # Virtual environments
 .venv/
