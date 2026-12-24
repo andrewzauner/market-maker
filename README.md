@@ -309,7 +309,7 @@ python -m market_maker.paper_trial run       # today's trades, now
 
 It can only reach Alpaca's paper address. Its settings are fixed in `market_maker/paper_trial.py`. It keeps its own books in `data/paper_trial.json`: ticker changes, splits and buyouts are followed (a buyout is booked at the last known price), and it stops trading if the books and the account disagree. Dividends are not counted, for the trial or for SPY. Don't trade the same stocks in that account by other means.
 
-**On a NAS** (any that runs Docker, Intel/AMD or 64-bit ARM; about 512 MB of free memory):
+**On a NAS** (or any machine that runs Docker and is always on, Intel/AMD or 64-bit ARM). An old laptop is enough: it works for about a minute each trading day on one core, peaks at about 550 MB of memory, and is capped at one core and 1 GB. On a laptop, turn off sleep, also for a closed lid.
 
 1. Copy or clone this repository to the NAS.
 2. Copy `.env.example` to `.env` and fill in the Alpaca **paper** keys.

@@ -5,6 +5,10 @@ services:
     container_name: paper-trial
     restart: unless-stopped
     env_file: .env          # MARKET_MAKER_API_KEY and MARKET_MAKER_API_SECRET, Alpaca paper keys
+    environment: {OPENBLAS_NUM_THREADS: 1}
+    cpus: 1                 # the daily download is a short burst; leave the rest of the machine alone
+    cpu_shares: 256         # and give way to anything else that is busy
+    mem_limit: 1g           # it peaks at about 550 MB
     volumes:
       - ./data:/app/data    # the trial's books; keep them
     logging:
