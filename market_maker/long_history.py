@@ -2,6 +2,7 @@
 
     python -m market_maker.long_history download      # a few MB from Ken French's data library, into data/french/
     python -m market_maker.long_history test
+    python -m market_maker.long_history etfs          # the chosen rules as real funds, needs Alpaca keys
 
 Each rule holds the best fifth of US stocks by one measure, weighted by
 company size, without shorting. Rules are also combined in equal parts. The
@@ -12,6 +13,7 @@ the later years; the rest are printed for context and prove nothing.
 import argparse
 import io
 import itertools
+import json
 import os
 import re
 import urllib.request
@@ -132,13 +134,52 @@ def verdict(returns: pd.Series, table: pd.DataFrame) -> dict:
             "earned more than the market": whole["yearly"] > market["yearly"]}
 
 
+# One large, long-running US fund per chosen rule. Prices are after the funds' own fees and trading.
+FUNDS = {"momentum": "MTUM", "cheap (book)": "VLUE", "profitable": "QUAL", "buying back": "PKW"}
+
+
+def compare_funds(closes: pd.DataFrame) -> pd.DataFrame:
+    """Monthly returns of an equal mix of the funds, each fund, the market (SPY) and cash (BIL)."""
+    monthly = closes.groupby(closes.index.to_period("M")).last().pct_change(fill_method=None).dropna()
+    monthly = monthly.rename(columns={"SPY": MARKET, "BIL": CASH})
+    monthly.insert(0, "MIX", monthly[list(FUNDS.values())].mean(axis=1))
+    return monthly
+
+
+def fund_closes(config: str) -> pd.DataFrame:
+    """Daily closes since 2016, adjusted for splits and dividends."""
+    from .daily import AlpacaBars
+    with open(config) as f:
+        api = json.load(f)["api"]
+    today = pd.Timestamp.today()
+    last_month_end = (today.to_period("M") - 1).end_time.date().isoformat()
+    bars = AlpacaBars(api["key"], api["secret"]).bars([*FUNDS.values(), "SPY", "BIL"], "1Day", "2016-01-01",
+                                                      last_month_end)
+    return pd.DataFrame({s: pd.Series({pd.Timestamp(r[0]): r[4] for r in rows}) for s, rows in bars.items()})
+
+
+def show(returns_by_name: dict, table: pd.DataFrame):
+    print(f"{table.index[0]} to {table.index[-1]}")
+    print(f"{'':18}{'yearly':>8}{'swings':>8}{'worst':>8}{'sharpe':>8}{'beta':>6}{'alpha':>8}{'t':>6}")
+    for name, returns in returns_by_name.items():
+        m = measure(returns.loc[table.index], table)
+        print(f"{name:18}{m['yearly']:>8.1%}{m['swings']:>8.1%}{m['worst']:>8.1%}{m['sharpe']:>8.2f}"
+              f"{m['beta']:>6.2f}{m['alpha']:>8.1%}{m['t']:>6.1f}")
+    print()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("download", "test"))
+    parser.add_argument("command", choices=("download", "test", "etfs"))
+    parser.add_argument("--config", default="config.json")
     parser.add_argument("--root", default=ROOT)
     args = parser.parse_args(argv)
     if args.command == "download":
         download(args.root)
+        return
+    if args.command == "etfs":
+        funds = compare_funds(fund_closes(args.config))
+        show({name: funds[name] for name in funds if name != CASH}, funds)
         return
     table = load(args.root)
     best = choose(table)
@@ -146,14 +187,7 @@ def main(argv=None):
     chosen = table[list(best)].mean(axis=1)
     shown = {MARKET: table[MARKET], "CHOSEN": chosen, **{r: table[r] for r in (*RULES, TREND)}}
     for start, end in (CHOOSE, CHECK, *HALVES):
-        part = table.loc[start:end]
-        print(f"{part.index[0]} to {part.index[-1]}")
-        print(f"{'':18}{'yearly':>8}{'swings':>8}{'worst':>8}{'sharpe':>8}{'beta':>6}{'alpha':>8}{'t':>6}")
-        for name, returns in shown.items():
-            m = measure(returns.loc[part.index], part)
-            print(f"{name:18}{m['yearly']:>8.1%}{m['swings']:>8.1%}{m['worst']:>8.1%}{m['sharpe']:>8.2f}"
-                  f"{m['beta']:>6.2f}{m['alpha']:>8.1%}{m['t']:>6.1f}")
-        print()
+        show(shown, table.loc[start:end])
     checks = verdict(chosen, table)
     for what, ok in checks.items():
         print(f"{'yes' if ok else 'NO ':3}  {what}")

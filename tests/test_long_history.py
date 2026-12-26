@@ -62,3 +62,12 @@ def test_verdict_needs_every_check():
     assert all(lh.verdict(good, table).values())
     good.loc["2013-01":] -= 0.008
     assert not all(lh.verdict(good, table).values())
+
+
+def test_fund_returns_run_from_month_end_to_month_end():
+    days = pd.to_datetime(["2020-01-02", "2020-01-31", "2020-02-03", "2020-02-28"])
+    closes = pd.DataFrame({s: [90.0, 100.0, 50.0, 110.0] for s in (*lh.FUNDS.values(), "SPY", "BIL")}, index=days)
+    closes["MTUM"] = [90.0, 100.0, 50.0, 150.0]
+    funds = lh.compare_funds(closes)
+    assert len(funds) == 1 and funds["MIX"].iloc[0] == pytest.approx((0.5 + 3 * 0.1) / 4)
+    assert funds[lh.MARKET].iloc[0] == pytest.approx(0.1)
