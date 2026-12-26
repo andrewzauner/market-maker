@@ -318,6 +318,34 @@ It can only reach Alpaca's paper address. Its settings are fixed in `market_make
 
 `docker logs paper-trial` shows what it did, and `docker exec paper-trial python -m market_maker.paper_trial status` shows the result so far. The container turns "unhealthy" if the service hasn't worked for 45 minutes.
 
+### Sixty years of well-known rules
+
+`market_maker/long_history.py` asks whether the famous stock-picking rules, alone or mixed, still beat simply holding the market. It uses [Ken French's data](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html) for all US stocks.
+
+```bash
+python -m market_maker.long_history download   # a few MB, into data/french/
+python -m market_maker.long_history test       # choose on 1963-1999, check once on 2000 onwards
+python -m market_maker.long_history etfs       # the chosen mix as four real funds (needs Alpaca keys)
+```
+
+**Nothing here is worth trading instead of SPY.** Of 385 mixes, the surest before 2000 was equal parts momentum, cheap, profitable, and companies buying back shares. The rules, assumed costs and pass mark were committed before the first run. "Edge" is the yearly return beyond the market's after adjusting for risk:
+
+| Period | Mix, yearly | Market, yearly | Edge | t |
+|---|---|---|---|---|
+| Jul 1963 - Dec 1999 (chosen on this) | 15.8% | 12.6% | +2.7% | 5.5 |
+| 2000 - Oct 2026 | 9.9% | 8.4% | +1.5% | 2.1 |
+| 2013 - Oct 2026 | 15.3% | 14.7% | +0.2% | 0.2 |
+| Real funds: MTUM, VLUE, QUAL, PKW, Feb 2016 - Nov 2026 | 14.2% | 14.8% | -0.8% | -0.6 |
+
+It narrowly passed the mark set in advance, but the checks run afterwards don't back it up:
+
+- **The edge is the dot-com crash.** Starting in 2003 instead of 2000 leaves +0.1% a year (t = 0.2).
+- **Real funds following the same four ideas lost to SPY.** So did each fund on its own.
+- **It needs low costs.** Another 0.5% a year takes t down to 1.4.
+- **A good record before 2000 said nothing about what came after.** Across the 385 mixes the correlation between the two is 0.03.
+
+Holding the market only while it is above its 10-month average earned the same 8.4% a year as the market since 2000, with a worst drop of 18% instead of 50%. Since 2013 it earned 10.6% against 14.7%. That makes it a way to take less risk, not to earn more. Taxes are not counted anywhere here.
+
 ### Live data: IEX vs SIP
 
 Alpaca's free plan streams only **IEX** quotes in real time. IEX is one exchange whose book is often wider than the consolidated (SIP) quote and sometimes stale against it. Every backtest above decides from SIP quotes, which a free-plan bot never sees. The live feed is set by `api.data_feed` (`"iex"` by default, `"sip"` with a paid data plan).
